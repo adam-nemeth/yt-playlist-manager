@@ -1,0 +1,6 @@
+# Python packages for PlaylistManager.py, at the versions it was tested with.
+# Install with:  pip install -r requirements.txt
+google-api-python-client==2.158.0
+google-auth-oauthlib==1.5.0
+google-auth==2.37.0
+google-auth-httplib2==0.2.0

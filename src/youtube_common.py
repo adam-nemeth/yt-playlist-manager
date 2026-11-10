@@ -1,0 +1,488 @@
+#!/usr/bin/python
+# -*- coding: UTF-8 -*-
+
+# Shared YouTube playlist helper functions (used by PlaylistManager.py).
+
+import argparse
+import os
+import re
+import sys
+import unicodedata
+
+from apiclient.discovery import build
+from apiclient.errors import HttpError
+from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# The OAuth client of the Google Cloud project (see "Prerequisites" in PlaylistManager.py).
+CLIENT_SECRETS_FILE = os.path.join(SCRIPT_DIR, "client_secret.json")
+
+# The saved sign-in, next to the scripts regardless of the working directory.
+TOKEN_FILE = os.path.join(SCRIPT_DIR, "youtube-token.json")
+
+MISSING_CLIENT_SECRETS_MESSAGE = """
+ERROR: %s is missing.
+
+It is needed to sign in. Download the OAuth client ID ("Desktop app") of your Google Cloud
+project from https://console.cloud.google.com/apis/credentials and save it under that name.
+"""
+
+# Full read/write access to the signed-in user's YouTube account.
+YOUTUBE_READ_WRITE_SCOPE = "https://www.googleapis.com/auth/youtube"
+YOUTUBE_API_SERVICE_NAME = "youtube"
+YOUTUBE_API_VERSION = "v3"
+SCOPES = [YOUTUBE_READ_WRITE_SCOPE]
+
+# The authenticated YouTube client, set by authenticate().
+youtube = None
+
+
+def createArgumentParser(description):
+    return argparse.ArgumentParser(description=description)
+
+
+def loadSavedCredentials():
+    # Returns the saved sign-in, or None if there is none or the file cannot be used.
+    if not os.path.exists(TOKEN_FILE):
+        return None
+    try:
+        return Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
+    except (ValueError, KeyError) as e:
+        print("The saved sign-in in " + TOKEN_FILE + " cannot be used (" + str(e) + "); signing in again.")
+        return None
+
+
+def saveCredentials(credentials):
+    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+        f.write(credentials.to_json())
+
+
+def signIn():
+    # Opens the browser to sign in to the YouTube account; client_secret.json is only
+    # needed here, not when a saved sign-in exists.
+    if not os.path.exists(CLIENT_SECRETS_FILE):
+        print(MISSING_CLIENT_SECRETS_MESSAGE % CLIENT_SECRETS_FILE)
+        sys.exit(1)
+    flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRETS_FILE, SCOPES)
+    # port=0: any free local port receives Google's answer after the sign-in.
+    return flow.run_local_server(port=0)
+
+
+def authenticate(flags=None):
+    global youtube
+
+    credentials = loadSavedCredentials()
+
+    if credentials is not None and credentials.expired and credentials.refresh_token:
+        # Renew the access token now, so an expired or revoked sign-in is noticed here
+        # (and fixed by signing in again) instead of failing in the middle of the work.
+        try:
+            credentials.refresh(Request())
+            saveCredentials(credentials)
+        except RefreshError as e:
+            print("The saved sign-in has expired or was revoked (" + str(e) + "); signing in again.")
+            credentials = None
+
+    if credentials is None or not credentials.valid:
+        credentials = signIn()
+        saveCredentials(credentials)
+
+    youtube = build(YOUTUBE_API_SERVICE_NAME, YOUTUBE_API_VERSION, credentials=credentials)
+
+    return youtube
+
+
+# ------------------------------------------------
+
+def getPlaylistItemsJsonForPage(playlistId, pageToken):
+    return youtube.playlistItems().list(
+        part="snippet",
+        playlistId=playlistId,
+        maxResults=50,
+        pageToken=pageToken
+    ).execute()
+
+
+def parsePlaylistItemResponse(response):
+    items = []
+    for item in response["items"]:
+        resourceId = item["snippet"]["resourceId"]
+        title = item["snippet"]["title"]
+        position = item["snippet"]["position"]
+        playlistId = item["snippet"]["playlistId"]
+        id = item["id"]
+        items.append({"resourceId": resourceId,
+                      "title": title,
+                      "id": id,
+                      "position": position,
+                      "playlistId": playlistId
+                      }
+                     )
+    return items
+
+
+# List all videos
+def loadItemsInPlayList(playlistId):
+    items = []
+    pageToken = None
+    page = 1
+    while True:
+        playlist_list_response = getPlaylistItemsJsonForPage(playlistId, pageToken)
+        items = items + parsePlaylistItemResponse(playlist_list_response)
+        if "nextPageToken" in playlist_list_response:
+            pageToken = playlist_list_response["nextPageToken"]
+            page = page + 1
+        else:
+            break
+    print("Loaded " + str(len(items)) + " videos of " + playlistId)
+    return items
+
+
+# List the playlists of the authenticated user's channel
+def loadMyPlaylists():
+    playlists = []
+    pageToken = None
+    while True:
+        response = youtube.playlists().list(
+            part="snippet,contentDetails",
+            mine=True,
+            maxResults=50,
+            pageToken=pageToken
+        ).execute()
+        for item in response["items"]:
+            playlists.append({"id": item["id"],
+                              "title": item["snippet"]["title"],
+                              "itemCount": item["contentDetails"]["itemCount"]})
+        if "nextPageToken" in response:
+            pageToken = response["nextPageToken"]
+        else:
+            break
+    return playlists
+
+
+def getTitleOfVideo(video):
+    return video["title"]
+
+
+def getSortKeyOfVideo(video):
+    # Human-friendly title order: case-insensitive, accented letters next to their
+    # base letter (a, á, b, ...), and numbers compared by value ("2" before "10").
+    # The original title is the tie-breaker, so the order is always the same.
+    title = video["title"]
+    decomposed = unicodedata.normalize("NFKD", title)
+    plain = "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
+    parts = re.split(r"(\d+)", plain)
+    key = tuple((0, int(part), "") if part.isdigit() else (1, 0, part) for part in parts if part != "")
+    return (key, title)
+
+
+def clearPlaylist(playlistId):
+    items = loadItemsInPlayList(playlistId)
+    deleteItemsFromPlaylist(playlistId, items)
+
+
+def isQuotaError(error):
+    # The daily quota is used up: every further request fails, so there is no point going on.
+    return isinstance(error, HttpError) and "quotaExceeded" in str(error)
+
+
+def deleteItemsFromPlaylist(playlistId, items):
+    # Returns the titles of the items that could not be deleted.
+    failures = []
+    i = 0
+    for item in items:
+        print("Deleting " + str(i + 1) + "/" + str(len(items)) + " " + str(item["title"]) + " from " + playlistId)
+        try:
+            response = youtube.playlistItems().delete(
+                id=item["id"]
+            ).execute()
+        except Exception as e:
+            if isQuotaError(e):
+                raise
+            print("ERROR deleting '" + str(item["title"]) + "': " + str(e))
+            failures.append(str(item["title"]))
+        # print response
+        i = i + 1
+    return failures
+
+
+def addItemsToPlaylist(playlistId, items):
+    # Returns the titles of the items that could not be added
+    # (typically deleted or private videos of a source playlist).
+    failures = []
+    i = 0
+    for item in items:
+        print("Adding " + str(i + 1) + "/" + str(len(items)) + " '" + str(item["title"]) + "' to " + playlistId)
+        # A playlist item has no privacy setting of its own (it follows the video),
+        # so only the snippet is sent.
+        try:
+            response = youtube.playlistItems().insert(
+                part="snippet",
+                body=dict(
+                    snippet=dict(
+                        playlistId=playlistId,
+                        resourceId=item["resourceId"]
+                    )
+                )
+            ).execute()
+        except Exception as e:
+            if isQuotaError(e):
+                raise
+            print("ERROR adding '" + str(item["title"]) + "': " + str(e))
+            failures.append(str(item["title"]))
+        # print response
+        i = i + 1
+    return failures
+
+
+def insertVideoToPlaylist(playlistId, videoId):
+    # Adds one video to the end of the playlist and returns the new playlist item.
+    response = youtube.playlistItems().insert(
+        part="snippet",
+        body=dict(
+            snippet=dict(
+                playlistId=playlistId,
+                resourceId=dict(kind="youtube#video", videoId=videoId)
+            )
+        )
+    ).execute()
+    return parsePlaylistItemResponse({"items": [response]})[0]
+
+
+def loadVideoTitles(videoIds):
+    # Returns {videoId: title} for the videos that exist and are visible to the user.
+    titles = {}
+    videoIds = list(videoIds)
+    for start in range(0, len(videoIds), 50):
+        response = youtube.videos().list(
+            part="snippet",
+            id=",".join(videoIds[start:start + 50]),
+            maxResults=50
+        ).execute()
+        for item in response.get("items", []):
+            titles[item["id"]] = item["snippet"]["title"]
+    return titles
+
+
+def setItemPositionInPlaylist(item, newPosition):
+    response = youtube.playlistItems().update(
+        part="snippet",
+        body=dict(
+            id=item["id"],
+            snippet=dict(
+                playlistId=item["playlistId"],
+                resourceId=item["resourceId"],
+                position=newPosition
+            )
+        )
+    ).execute()
+
+
+def modifyVideoTitle(videoId, newTitle):
+    print("Renaming " + str(videoId) + " to '" + str(newTitle) + "'")
+
+    response = youtube.videos().list(
+        part="snippet",
+        id=videoId
+    ).execute()
+
+    if not response.get("items"):
+        raise ValueError("Video not found (deleted, private or not accessible): " + str(videoId))
+
+    oldSnippet = response["items"][0]["snippet"]
+    categoryId = oldSnippet["categoryId"]
+
+    # videos.update with part="snippet" replaces the whole snippet, so the writable
+    # fields (description, tags, ...) must be sent back, otherwise they get cleared.
+    snippet = dict(
+        title=newTitle,
+        categoryId=categoryId
+    )
+    for key in ("description", "tags", "defaultLanguage", "defaultAudioLanguage"):
+        if key in oldSnippet:
+            snippet[key] = oldSnippet[key]
+
+    response = youtube.videos().update(
+        part="snippet",
+        body=dict(
+            id=videoId,
+            snippet=snippet
+        )
+    ).execute()
+
+
+def hasVideoId(items, videoId):
+    for item in items:
+        if item["resourceId"]["videoId"] == videoId:
+            return True
+    return False
+
+
+def missingFromTarget(sourceItems, targetItems):
+    # Every video is returned only once, even if it appears in several source playlists.
+    targetVideoIds = set(item["resourceId"]["videoId"] for item in targetItems)
+    missing = []
+    for item in sourceItems:
+        videoId = item["resourceId"]["videoId"]
+        if videoId not in targetVideoIds:
+            missing.append(item)
+            targetVideoIds.add(videoId)
+    return missing
+
+
+def duplicatesInPlaylist(items):
+    # Playlist entries whose video already appears earlier in the same playlist.
+    seenVideoIds = set()
+    duplicates = []
+    for item in sorted(items, key=lambda x: x["position"]):
+        videoId = item["resourceId"]["videoId"]
+        if videoId in seenVideoIds:
+            duplicates.append(item)
+        else:
+            seenVideoIds.add(videoId)
+    return duplicates
+
+
+def sortPlaylist(targetPlaylistId, reverse, dryRun=False):
+    print("Sorting " + targetPlaylistId)
+    targetItems = loadItemsInPlayList(targetPlaylistId)
+    return sortItems(targetItems, reverse, dryRun)
+
+
+def sortItems(items, reverse, dryRun=False):
+    # Sorts the given playlist items by title; returns the number of moves.
+    sortedItems = sorted(items, key=getSortKeyOfVideo, reverse=reverse)
+
+    # reorderPlaylist keeps track of how every move shifts the other items,
+    # so the result is correct and only the needed updates are sent.
+    return reorderPlaylist(items, sortedItems, dryRun=dryRun)
+
+
+def planReorder(items, orderedItems):
+    # Returns the list of (item, newPosition) moves that put the playlist items into
+    # the order given by orderedItems. A local copy of the current order is kept in
+    # sync with every move (moving an item shifts the others), so only the needed
+    # moves are planned, and every item is moved at most once.
+    currentOrder = [item["id"] for item in sorted(items, key=lambda x: x["position"])]
+    plan = []
+    for newPosition, item in enumerate(orderedItems):
+        if currentOrder[newPosition] == item["id"]:
+            continue
+        plan.append((item, newPosition))
+        currentOrder.remove(item["id"])
+        currentOrder.insert(newPosition, item["id"])
+    return plan
+
+
+def reorderPlaylist(items, orderedItems, dryRun=False):
+    # Moves the playlist items into the order given by orderedItems, and logs
+    # how many items are already in place and how many moves are needed.
+    plan = planReorder(items, orderedItems)
+
+    total = len(orderedItems)
+
+    if not plan:
+        print("Already in order (" + str(total) + " items).")
+        return 0
+
+    print(str(total - len(plan)) + " of " + str(total) + " items in order, " + str(len(plan)) + " to move.")
+
+    for moveNumber, (item, newPosition) in enumerate(plan, start=1):
+        if dryRun:
+            print("[dry-run] Move " + str(moveNumber) + "/" + str(len(plan)) + ": would move '"
+                  + str(item["title"]) + "' to " + str(newPosition))
+        else:
+            print("Move " + str(moveNumber) + "/" + str(len(plan)) + ": '"
+                  + str(item["title"]) + "' to " + str(newPosition))
+            setItemPositionInPlaylist(item, newPosition)
+    return len(plan)
+
+
+def replaceInTitle(playlistId, fromStr, toStr, dryRun=False):
+    # Returns the titles of the videos that could not be renamed
+    # (typically videos of other channels in the playlist).
+    if not fromStr:
+        # "abc".replace("", "x") gives "xaxbxcx", which would mangle every title.
+        raise ValueError("The text to replace must not be empty")
+
+    items = loadItemsInPlayList(playlistId)
+    failures = []
+    for item in items:
+        newTitle = item["title"].replace(fromStr, toStr)
+        # Only update the videos whose title actually changes.
+        if newTitle == item["title"]:
+            continue
+        if dryRun:
+            print("[dry-run] Would rename '" + str(item["title"]) + "' to '" + newTitle + "'")
+            continue
+        try:
+            modifyVideoTitle(item["resourceId"]["videoId"], newTitle)
+        except Exception as e:
+            if isQuotaError(e):
+                raise
+            # Skip this video and go on with the others.
+            print("ERROR renaming '" + str(item["title"]) + "': " + str(e))
+            failures.append(str(item["title"]))
+    return failures
+
+
+def planMerge(sourcePlaylistIds, targetPlaylistId):
+    # Works out what merging the source playlists into the target needs, without changing
+    # anything. Returns (target items, items to add, items to delete) and prints the lists.
+    # Load source playlists
+    sourceItems = []
+    for playListId in sourcePlaylistIds:
+        sourceItems = sourceItems + loadItemsInPlayList(playListId)
+
+    # Load target playlist
+    targetItems = loadItemsInPlayList(targetPlaylistId)
+
+    itemsToAdd = missingFromTarget(sourceItems, targetItems)
+    # Videos no longer in any source playlist, plus repeated entries of the same video.
+    # missingFromTarget returns one entry per video, so the not-yet-selected
+    # duplicates are added separately.
+    itemsToDelete = missingFromTarget(targetItems, sourceItems)
+    deleteIds = set(item["id"] for item in itemsToDelete)
+    for item in duplicatesInPlaylist(targetItems):
+        if item["id"] not in deleteIds:
+            itemsToDelete.append(item)
+            deleteIds.add(item["id"])
+
+    print("to add: " + str(len(itemsToAdd)))
+    for item in itemsToAdd:
+        print("  + " + str(item["title"]))
+    print("to delete: " + str(len(itemsToDelete)))
+    for item in itemsToDelete:
+        print("  - " + str(item["title"]))
+    return targetItems, itemsToAdd, itemsToDelete
+
+
+def mergedTargetItems(targetPlaylistId, targetItems, itemsToAdd, itemsToDelete):
+    # What the target playlist will contain after the merge (deletions removed, additions at
+    # the end), used by the dry run to show the sort that would follow.
+    deleteIds = set(item["id"] for item in itemsToDelete)
+    kept = [item for item in sorted(targetItems, key=lambda x: x["position"]) if item["id"] not in deleteIds]
+    added = [dict(item, id="new:" + item["resourceId"]["videoId"], playlistId=targetPlaylistId)
+             for item in itemsToAdd]
+    return [dict(item, position=position) for position, item in enumerate(kept + added)]
+
+
+def mergeToTargetPlaylist(sourcePlaylistIds, targetPlaylistId):
+    # Makes the target playlist contain exactly the videos of the source playlists, once each:
+    # missing videos are added, and videos that are in none of the sources (also ones added
+    # to the target by hand) and repeated entries are deleted from the target.
+    # Returns the titles of the videos that could not be added or deleted.
+    targetItems, itemsToAdd, itemsToDelete = planMerge(sourcePlaylistIds, targetPlaylistId)
+
+    # Synchronize with target
+    # clearPlaylist(targetPlaylistId)
+    failures = deleteItemsFromPlaylist(targetPlaylistId, itemsToDelete)
+    failures = failures + addItemsToPlaylist(targetPlaylistId, itemsToAdd)
+
+    # The target playlist is sorted once by the caller (PlaylistManager.py merge),
+    # so it is not sorted here as well.
+    return failures

@@ -1,0 +1,221 @@
+# -*- coding: UTF-8 -*-
+
+# End-to-end tests of the PlaylistManager.py command line, run against a FakeYouTube
+# (the sign-in is skipped, everything else runs as with a real YouTube account).
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import httplib2
+from apiclient.errors import HttpError
+from google.auth.exceptions import RefreshError
+
+from helpers import FakeYouTubeTestCase
+import youtube_common
+import PlaylistManager
+
+
+class PlaylistManagerTest(FakeYouTubeTestCase):
+
+    def setUp(self):
+        FakeYouTubeTestCase.setUp(self)
+        self.folder = tempfile.mkdtemp()
+        self.signIn = mock.patch.object(youtube_common, "authenticate")
+        self.authenticate = self.signIn.start()
+
+    def tearDown(self):
+        self.signIn.stop()
+        shutil.rmtree(self.folder)
+        FakeYouTubeTestCase.tearDown(self)
+
+    def runCommand(self, *arguments):
+        # Runs PlaylistManager.py with the given arguments; returns the exit code.
+        with mock.patch.object(sys, "argv", ["PlaylistManager.py"] + list(arguments)):
+            try:
+                PlaylistManager.main()
+            except SystemExit as e:
+                return e.code
+        return 0
+
+    def test_sort(self):
+        self.api.addPlaylist("PL", self.addVideos(["b", "c", "a"]))
+        self.assertEqual(self.runCommand("sort", "PL"), 0)
+        self.assertEqual(self.titlesIn("PL"), ["a", "b", "c"])
+        self.assertIn("END", self.output.getvalue())
+
+    def test_sort_reverse_several_playlists(self):
+        self.api.addPlaylist("P1", self.addVideos(["b", "a"], prefix="one"))
+        self.api.addPlaylist("P2", self.addVideos(["y", "z"], prefix="two"))
+        self.assertEqual(self.runCommand("sort", "P1", "P2", "--reverse"), 0)
+        self.assertEqual(self.titlesIn("P1"), ["b", "a"])
+        self.assertEqual(self.titlesIn("P2"), ["z", "y"])
+
+    def test_merge(self):
+        a, b, c = self.addVideos(["a", "b", "c"])
+        self.api.addPlaylist("NEW", [c, a])
+        self.api.addPlaylist("OLD", [b])
+        self.api.addPlaylist("T", [])
+        code = self.runCommand("merge", "--target", "T", "--sources", "NEW", "OLD",
+                               "--sort-first", "NEW", "--reverse")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.titlesIn("NEW"), ["a", "c"])
+        self.assertEqual(self.titlesIn("T"), ["c", "b", "a"])
+
+    def test_sort_dry_run_changes_nothing(self):
+        self.api.addPlaylist("PL", self.addVideos(["b", "c", "a"]))
+        self.assertEqual(self.runCommand("sort", "PL", "--dry-run"), 0)
+        self.assertEqual(self.titlesIn("PL"), ["b", "c", "a"])
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("[dry-run] Move 1/1: would move 'a' to 0", self.output.getvalue())
+
+    def test_merge_dry_run_shows_everything_and_changes_nothing(self):
+        a, b, c, x = self.addVideos(["a", "b", "c", "x"])
+        self.api.addPlaylist("NEW", [c, a])
+        self.api.addPlaylist("OLD", [b])
+        self.api.addPlaylist("T", [x, a])
+        code = self.runCommand("merge", "--target", "T", "--sources", "NEW", "OLD",
+                               "--sort-first", "NEW", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.titlesIn("NEW"), ["c", "a"])
+        self.assertEqual(self.titlesIn("T"), ["x", "a"])
+        output = self.output.getvalue()
+        self.assertIn("  + c", output)
+        self.assertIn("  + b", output)
+        self.assertIn("  - x", output)
+        # After the merge T would be: a, c, b -> sorted a, b, c: one move ("b" to position 1).
+        self.assertIn("2 of 3 items in order, 1 to move.", output)
+        self.assertIn("would move 'b' to 1", output)
+
+    def test_merge_dry_run_plan_matches_the_real_merge(self):
+        videoIds = self.addVideos(["Video %02d" % n for n in range(20)])
+        self.api.addPlaylist("S1", videoIds[0:12:2])
+        self.api.addPlaylist("S2", videoIds[5:20:3])
+        self.api.addPlaylist("T", videoIds[10:20] + videoIds[3:6])
+        self.runCommand("merge", "--target", "T", "--sources", "S1", "S2", "--dry-run")
+        plannedMoves = self.output.getvalue().count("[dry-run] Move ")
+        self.runCommand("merge", "--target", "T", "--sources", "S1", "S2")
+        self.assertEqual(self.api.countCalls("update"), plannedMoves)
+
+    def test_merge_continues_past_a_deleted_video_and_exits_with_2(self):
+        a, b, gone = self.addVideos(["a", "b", "gone"])
+        self.api.addPlaylist("S", [a, gone, b])
+        self.api.addPlaylist("T", [])
+        self.api.failInsertFor.add(gone)
+        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S"), 2)
+        self.assertEqual(self.titlesIn("T"), ["a", "b"])
+        self.assertIn("could not be added or deleted", self.output.getvalue())
+
+    def test_merge_stops_when_the_quota_is_used_up(self):
+        a, b = self.addVideos(["a", "b"])
+        self.api.addPlaylist("S", [a, b])
+        self.api.addPlaylist("T", [])
+        self.api.writesLeft = 1
+        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S"), 3)
+        self.assertIn("quota is used up", self.output.getvalue())
+        self.api.writesLeft = None
+        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S"), 0)
+        self.assertEqual(sorted(self.titlesIn("T")), ["a", "b"])
+
+    def test_save_edit_load(self):
+        self.api.addPlaylist("PL", self.addVideos(["a", "b", "c"]))
+        csvFile = os.path.join(self.folder, "pl.csv")
+        self.assertEqual(self.runCommand("youtube-to-csv", "PL", csvFile), 0)
+        with open(csvFile, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+        with open(csvFile, "w", encoding="utf-8-sig") as f:
+            f.write("\n".join([lines[0]] + list(reversed(lines[1:]))) + "\n")
+        self.assertEqual(self.runCommand("csv-to-youtube", "PL", csvFile, "--dry-run"), 0)
+        self.assertEqual(self.titlesIn("PL"), ["a", "b", "c"])
+        self.assertEqual(self.runCommand("csv-to-youtube", "PL", csvFile), 0)
+        self.assertEqual(self.titlesIn("PL"), ["c", "b", "a"])
+
+    def test_load_invalid_csv_exits_with_1_and_changes_nothing(self):
+        self.api.addPlaylist("PL", self.addVideos(["a", "b"]))
+        csvFile = os.path.join(self.folder, "pl.csv")
+        self.runCommand("youtube-to-csv", "PL", csvFile)
+        with open(csvFile, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+        with open(csvFile, "w", encoding="utf-8-sig") as f:
+            f.write("\n".join(lines[:2]) + "\n")   # second video missing
+        self.assertEqual(self.runCommand("csv-to-youtube", "PL", csvFile), 1)
+        self.assertIn("nothing was changed", self.output.getvalue())
+        self.assertEqual(self.api.calls, [])
+
+    def test_load_missing_file_fails_before_signing_in(self):
+        self.assertEqual(self.runCommand("csv-to-youtube", "PL", os.path.join(self.folder, "none.csv")), 1)
+        self.authenticate.assert_not_called()
+
+    def test_failed_change_exits_with_2(self):
+        a, b = self.addVideos(["a", "b"])
+        self.api.addPlaylist("PL", [a, b])
+        self.api.failRenameFor.add(a)
+        csvFile = os.path.join(self.folder, "pl.csv")
+        self.runCommand("youtube-to-csv", "PL", csvFile)
+        with open(csvFile, encoding="utf-8-sig") as f:
+            content = f.read()
+        with open(csvFile, "w", encoding="utf-8-sig") as f:
+            f.write(content.replace("a;", "renamed;", 1))
+        self.assertEqual(self.runCommand("csv-to-youtube", "PL", csvFile), 2)
+
+    def test_api_error_exits_with_3_and_explains(self):
+        error = HttpError(httplib2.Response({"status": 403}), b'{"error": {"message": "quotaExceeded"}}')
+        with mock.patch.object(youtube_common, "loadItemsInPlayList", side_effect=error):
+            self.assertEqual(self.runCommand("sort", "PL"), 3)
+        self.assertIn("Run the same command again to continue", self.output.getvalue())
+
+    def test_sign_in_lost_during_the_run_exits_with_3_and_explains(self):
+        error = RefreshError("invalid_grant: Token has been expired or revoked.")
+        with mock.patch.object(youtube_common, "loadItemsInPlayList", side_effect=error):
+            self.assertEqual(self.runCommand("sort", "PL"), 3)
+        self.assertIn("youtube-token.json and run the same command again", self.output.getvalue())
+
+    def test_replace(self):
+        self.api.addPlaylist("PL", self.addVideos(["x.mp4", "y"]))
+        self.assertEqual(self.runCommand("replace", "PL", ".mp4", ""), 0)
+        self.assertEqual(sorted(self.titlesIn("PL")), ["x", "y"])
+
+    def test_replace_with_a_foreign_video_exits_with_2_and_renames_the_rest(self):
+        mine, foreign, mine2 = self.addVideos(["mine.mp4", "foreign.mp4", "mine2.mp4"])
+        self.api.addPlaylist("PL", [mine, foreign, mine2])
+        self.api.failRenameFor.add(foreign)
+        self.assertEqual(self.runCommand("replace", "PL", ".mp4", ""), 2)
+        self.assertEqual(self.titlesIn("PL"), ["mine", "foreign.mp4", "mine2"])
+        self.assertIn("1 video(s) could not be renamed", self.output.getvalue())
+        # Running it again only retries the video that failed.
+        renamesBefore = self.api.countCalls("videoUpdate")
+        self.assertEqual(self.runCommand("replace", "PL", ".mp4", ""), 2)
+        self.assertEqual(self.api.countCalls("videoUpdate"), renamesBefore)
+
+    def test_replace_with_empty_search_text_exits_with_1_before_signing_in(self):
+        self.api.addPlaylist("PL", self.addVideos(["Video 1"]))
+        self.assertEqual(self.runCommand("replace", "PL", "", "x"), 1)
+        self.authenticate.assert_not_called()
+        self.assertEqual(self.titlesIn("PL"), ["Video 1"])
+
+    def test_hungarian_output_to_a_file_or_pipe_does_not_crash(self):
+        # Run the real script in a new process with its output going to a pipe, without
+        # PYTHONIOENCODING, like "MyPlaylists.cmd > log.txt". The error message
+        # contains the (missing) file name, which has Hungarian letters.
+        environment = dict(os.environ)
+        environment.pop("PYTHONIOENCODING", None)
+        environment.pop("PYTHONUTF8", None)
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "PlaylistManager.py")
+        missingFile = os.path.join(self.folder, "Árvíztűrő tükörfúrógép.csv")
+        result = subprocess.run([sys.executable, script, "csv-to-youtube", "PL", missingFile],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
+        self.assertEqual(result.returncode, 1, result.stderr.decode("utf-8", "replace"))
+        self.assertIn("Árvíztűrő tükörfúrógép.csv", result.stdout.decode("utf-8"))
+
+    def test_unknown_mode_is_rejected(self):
+        with mock.patch("sys.stderr"):
+            self.assertEqual(self.runCommand("export", "PL", "x.csv"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

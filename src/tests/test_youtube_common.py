@@ -1,0 +1,291 @@
+# -*- coding: UTF-8 -*-
+
+# Tests of the playlist functions in youtube_common.py, run against a FakeYouTube.
+
+import contextlib
+import datetime
+import io
+import os
+import random
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+from google.auth.exceptions import RefreshError
+from google.oauth2.credentials import Credentials
+
+from helpers import FakeYouTubeTestCase
+from fake_youtube import FakeYouTube
+import youtube_common
+from youtube_common import (getSortKeyOfVideo, planReorder, reorderPlaylist, sortPlaylist,
+                            mergeToTargetPlaylist, modifyVideoTitle, replaceInTitle,
+                            loadItemsInPlayList)
+
+
+def sortedTitles(titles):
+    return sorted(titles, key=lambda t: getSortKeyOfVideo({"title": t}))
+
+
+class SortKeyTest(unittest.TestCase):
+
+    def test_case_insensitive(self):
+        self.assertEqual(sortedTitles(["b", "A", "a", "B"]), ["A", "a", "B", "b"])
+
+    def test_accented_letters_next_to_base_letter(self):
+        self.assertEqual(sortedTitles(["Zebra", "Ádám", "alma", "ablak", "Ágnes", "b"]),
+                         ["ablak", "Ádám", "Ágnes", "alma", "b", "Zebra"])
+
+    def test_numbers_by_value(self):
+        self.assertEqual(sortedTitles(["10 hét", "2 hét", "1 hét"]), ["1 hét", "2 hét", "10 hét"])
+        self.assertEqual(sortedTitles(["Part 10", "Part 9", "Part 1"]), ["Part 1", "Part 9", "Part 10"])
+
+    def test_same_order_every_time(self):
+        titles = ["a", "A", "á", "Á"]
+        self.assertEqual(sortedTitles(titles), sortedTitles(list(reversed(titles))))
+
+
+class ReorderTest(FakeYouTubeTestCase):
+
+    def makePlaylist(self, count):
+        videoIds = self.addVideos(["Video %d" % n for n in range(count)])
+        self.api.addPlaylist("PL", videoIds)
+        return loadItemsInPlayList("PL")
+
+    def test_random_orders_end_up_correct(self):
+        random.seed(1)
+        for trial in range(100):
+            self.api = FakeYouTube()
+            youtube_common.youtube = self.api
+            items = self.makePlaylist(random.randint(1, 25))
+            target = items[:]
+            random.shuffle(target)
+            reorderPlaylist(items, target)
+            self.assertEqual(self.api.itemIdsIn("PL"), [i["id"] for i in target])
+
+    def test_already_in_order_sends_nothing(self):
+        items = self.makePlaylist(10)
+        self.assertEqual(reorderPlaylist(items, items), 0)
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("Already in order (10 items).", self.output.getvalue())
+
+    def test_one_item_from_the_end_to_the_front_is_one_move(self):
+        items = self.makePlaylist(500)
+        self.assertEqual(reorderPlaylist(items, [items[-1]] + items[:-1]), 1)
+        self.assertEqual(self.api.countCalls("update"), 1)
+        self.assertIn("499 of 500 items in order, 1 to move.", self.output.getvalue())
+
+    def test_dry_run_sends_nothing(self):
+        items = self.makePlaylist(5)
+        self.assertEqual(reorderPlaylist(items, list(reversed(items)), dryRun=True), 4)
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.api.itemIdsIn("PL"), [i["id"] for i in items])
+
+    def test_plan_moves_each_item_at_most_once(self):
+        random.seed(2)
+        items = self.makePlaylist(40)
+        target = items[:]
+        random.shuffle(target)
+        movedIds = [item["id"] for (item, position) in planReorder(items, target)]
+        self.assertEqual(len(movedIds), len(set(movedIds)))
+
+
+class SortPlaylistTest(FakeYouTubeTestCase):
+
+    def test_sorts_a_multi_page_playlist(self):
+        # 120 items = 3 pages of 50, so paging is exercised too.
+        random.seed(3)
+        titles = ["Video %03d" % n for n in range(120)]
+        random.shuffle(titles)
+        self.api.addPlaylist("PL", self.addVideos(titles))
+        sortPlaylist("PL", reverse=False)
+        self.assertEqual(self.titlesIn("PL"), sortedTitles(titles))
+
+    def test_reverse(self):
+        titles = ["b", "c", "a"]
+        self.api.addPlaylist("PL", self.addVideos(titles))
+        sortPlaylist("PL", reverse=True)
+        self.assertEqual(self.titlesIn("PL"), ["c", "b", "a"])
+
+    def test_sorting_again_sends_nothing(self):
+        self.api.addPlaylist("PL", self.addVideos(["c", "a", "b"]))
+        sortPlaylist("PL", reverse=False)
+        callsAfterFirstSort = len(self.api.calls)
+        sortPlaylist("PL", reverse=False)
+        self.assertEqual(len(self.api.calls), callsAfterFirstSort)
+
+    def test_one_new_item_in_a_sorted_playlist_is_one_move(self):
+        titles = ["Video %03d" % n for n in range(1, 200)]
+        videoIds = self.addVideos(titles)
+        newVideo = self.addVideos(["Video 000"], prefix="new")[0]
+        self.api.addPlaylist("PL", videoIds + [newVideo])
+        sortPlaylist("PL", reverse=False)
+        self.assertEqual(self.api.countCalls("update"), 1)
+        self.assertEqual(self.titlesIn("PL")[0], "Video 000")
+
+
+class MergeTest(FakeYouTubeTestCase):
+
+    def test_adds_missing_once_and_removes_stale_and_duplicates(self):
+        a, b, c, x = self.addVideos(["a", "b", "c", "x"])
+        self.api.addPlaylist("S1", [a, b])
+        self.api.addPlaylist("S2", [b, c])              # b is in both sources
+        self.api.addPlaylist("T", [a, a, x])            # a twice, x not in any source
+        mergeToTargetPlaylist(["S1", "S2", "S1"], "T")  # S1 listed twice
+        self.assertEqual(sorted(self.api.videoIdsIn("T")), sorted([a, b, c]))
+        self.assertEqual(self.api.countCalls("insert"), 2)
+        self.assertEqual(self.api.countCalls("delete"), 2)
+
+    def test_second_merge_changes_nothing(self):
+        a, b = self.addVideos(["a", "b"])
+        self.api.addPlaylist("S1", [a, b])
+        self.api.addPlaylist("T", [])
+        mergeToTargetPlaylist(["S1"], "T")
+        callsAfterFirstMerge = len(self.api.calls)
+        mergeToTargetPlaylist(["S1"], "T")
+        self.assertEqual(len(self.api.calls), callsAfterFirstMerge)
+
+
+class RenameTest(FakeYouTubeTestCase):
+
+    def test_rename_keeps_description_and_tags(self):
+        self.api.addVideo("abcdefghijk", "Old", description="Long description", tags=["x", "y"])
+        modifyVideoTitle("abcdefghijk", "New")
+        snippet = self.api.videoSnippets["abcdefghijk"]
+        self.assertEqual(snippet["title"], "New")
+        self.assertEqual(snippet["description"], "Long description")
+        self.assertEqual(snippet["tags"], ["x", "y"])
+        self.assertEqual(snippet["categoryId"], "22")
+
+    def test_rename_keeps_languages(self):
+        self.api.addVideo("abcdefghijk", "Old")
+        self.api.videoSnippets["abcdefghijk"].update(defaultLanguage="hu", defaultAudioLanguage="hu")
+        modifyVideoTitle("abcdefghijk", "New")
+        snippet = self.api.videoSnippets["abcdefghijk"]
+        self.assertEqual(snippet["defaultLanguage"], "hu")
+        self.assertEqual(snippet["defaultAudioLanguage"], "hu")
+
+    def test_rename_of_missing_video_fails_clearly(self):
+        with self.assertRaises(ValueError):
+            modifyVideoTitle("nosuchvideo", "New")
+
+    def test_replace_in_title_only_touches_changed_videos(self):
+        self.api.addPlaylist("PL", self.addVideos(["clip.mp4", "other", "x.mp4"]))
+        replaceInTitle("PL", ".mp4", "")
+        self.assertEqual(sorted(self.titlesIn("PL")), ["clip", "other", "x"])
+        self.assertEqual(self.api.countCalls("videoUpdate"), 2)
+
+    def test_replace_in_title_skips_videos_it_cannot_rename(self):
+        mine, foreign, mine2 = self.addVideos(["mine.mp4", "foreign.mp4", "mine2.mp4"])
+        self.api.addPlaylist("PL", [mine, foreign, mine2])
+        self.api.failRenameFor.add(foreign)
+        failures = replaceInTitle("PL", ".mp4", "")
+        self.assertEqual(failures, ["foreign.mp4"])
+        self.assertEqual(self.titlesIn("PL"), ["mine", "foreign.mp4", "mine2"])
+
+    def test_replace_in_title_stops_when_the_quota_is_used_up(self):
+        self.api.addPlaylist("PL", self.addVideos(["a.mp4", "b.mp4"]))
+        self.api.writesLeft = 0
+        with self.assertRaises(Exception) as raised:
+            replaceInTitle("PL", ".mp4", "")
+        self.assertIn("quotaExceeded", str(raised.exception))
+
+    def test_replace_in_title_rejects_empty_search_text(self):
+        self.api.addPlaylist("PL", self.addVideos(["Video 1"]))
+        with self.assertRaises(ValueError):
+            replaceInTitle("PL", "", "x")
+        self.assertEqual(self.titlesIn("PL"), ["Video 1"])
+
+    def test_replace_in_title_dry_run_sends_nothing(self):
+        self.api.addPlaylist("PL", self.addVideos(["clip.mp4"]))
+        replaceInTitle("PL", ".mp4", "", dryRun=True)
+        self.assertEqual(self.api.calls, [])
+
+
+def makeCredentials(expired=False):
+    # Real google-auth credentials (nothing is sent to Google in these tests).
+    expiry = datetime.datetime.utcnow() + datetime.timedelta(hours=-1 if expired else 1)
+    return Credentials(token="access-token", refresh_token="refresh-token",
+                       token_uri="https://oauth2.googleapis.com/token",
+                       client_id="client-id", client_secret="client-secret",
+                       scopes=youtube_common.SCOPES, expiry=expiry)
+
+
+class AuthenticateTest(unittest.TestCase):
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.tokenFile = os.path.join(self.folder, "youtube-token.json")
+        self.patches = [mock.patch.object(youtube_common, "TOKEN_FILE", self.tokenFile),
+                        mock.patch.object(youtube_common, "build")]
+        for patch in self.patches:
+            patch.start()
+        self.output = io.StringIO()
+
+    def tearDown(self):
+        for patch in self.patches:
+            patch.stop()
+        shutil.rmtree(self.folder)
+
+    def saveToken(self, credentials):
+        with open(self.tokenFile, "w", encoding="utf-8") as f:
+            f.write(credentials.to_json())
+
+    def authenticate(self, refreshError=None):
+        # Runs authenticate(); a new sign-in is faked. Returns the mocks of the sign-in and refresh.
+        def refresh(credentials, request):
+            if refreshError:
+                raise refreshError
+            credentials.token = "renewed-token"
+            credentials.expiry = datetime.datetime.utcnow() + datetime.timedelta(hours=1)
+        with mock.patch.object(youtube_common, "signIn", return_value=makeCredentials()) as signIn, \
+                mock.patch.object(Credentials, "refresh", autospec=True, side_effect=refresh) as refreshMock, \
+                contextlib.redirect_stdout(self.output):
+            youtube_common.authenticate()
+        return signIn, refreshMock
+
+    def test_valid_saved_sign_in_is_used(self):
+        self.saveToken(makeCredentials())
+        signIn, refresh = self.authenticate()
+        signIn.assert_not_called()
+        refresh.assert_not_called()
+
+    def test_expired_access_token_is_renewed_and_saved(self):
+        self.saveToken(makeCredentials(expired=True))
+        signIn, refresh = self.authenticate()
+        signIn.assert_not_called()
+        refresh.assert_called_once()
+        with open(self.tokenFile, encoding="utf-8") as f:
+            self.assertIn("renewed-token", f.read())
+
+    def test_revoked_sign_in_signs_in_again(self):
+        self.saveToken(makeCredentials(expired=True))
+        signIn, refresh = self.authenticate(refreshError=RefreshError("invalid_grant"))
+        signIn.assert_called_once()
+        self.assertIn("expired or was revoked", self.output.getvalue())
+
+    def test_no_saved_sign_in_signs_in_and_saves_it(self):
+        signIn, refresh = self.authenticate()
+        signIn.assert_called_once()
+        self.assertTrue(os.path.exists(self.tokenFile))
+        saved = Credentials.from_authorized_user_file(self.tokenFile, youtube_common.SCOPES)
+        self.assertEqual(saved.refresh_token, "refresh-token")
+
+    def test_unreadable_token_file_signs_in_again(self):
+        with open(self.tokenFile, "w", encoding="utf-8") as f:
+            f.write('{"not": "a token"}')
+        signIn, refresh = self.authenticate()
+        signIn.assert_called_once()
+        self.assertIn("cannot be used", self.output.getvalue())
+
+    def test_missing_client_secret_explains_and_exits(self):
+        with mock.patch.object(youtube_common, "CLIENT_SECRETS_FILE", os.path.join(self.folder, "none.json")), \
+                contextlib.redirect_stdout(self.output):
+            with self.assertRaises(SystemExit) as raised:
+                youtube_common.signIn()
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("none.json is missing", self.output.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

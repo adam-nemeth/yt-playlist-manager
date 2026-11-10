@@ -1,0 +1,15 @@
+# Secrets: together these give full access to the YouTube account. Never commit them.
+client_secret.json
+youtube-token.json
+youtube-oauth2.json
+
+# Playlist data written by youtube-to-csv (regenerated from YouTube at any time)
+*.csv
+*.csv.bak
+
+# Python
+__pycache__/
+*.pyc
+
+# IDE settings
+.idea/
