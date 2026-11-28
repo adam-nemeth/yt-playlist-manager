@@ -267,18 +267,38 @@ Options (the same for both):
    yt-playlist-manager csv-to-youtube PLxxxx... my-playlist.csv
    ```
 
-The file format (`;`-separated, UTF-8 with BOM, so Excel shows accented letters correctly):
+The file format (UTF-8 with BOM, so Excel shows accented letters correctly):
 
 ```csv
-title;videoId;playlistItemId
-Arrival in Italy;dQw4w9WgXcQ;UExhYmNkZWYxMjM0NTY3ODkwLjAxMjM0NTY3ODk
-Day 1 - Rome;aBcDeFgHiJk;UExhYmNkZWYxMjM0NTY3ODkwLjU2Qjg5RTIzNDU
-;https://youtu.be/xYz123AbC_d;
+title,videoId,playlistItemId
+Arrival in Italy,dQw4w9WgXcQ,UExhYmNkZWYxMjM0NTY3ODkwLjAxMjM0NTY3ODk
+Day 1 - Rome,aBcDeFgHiJk,UExhYmNkZWYxMjM0NTY3ODkwLjU2Qjg5RTIzNDU
+,https://youtu.be/xYz123AbC_d,
 ```
 
-Files saved by Excel with `,`, `;` or tab separators are all accepted. In Excel, use
-**Save As → CSV UTF-8**. Plain "CSV" in Excel is not UTF-8 and is rejected with a
-clear message.
+#### The separator (`--delimiter`)
+
+`youtube-to-csv` separates the cells with **the separator Excel uses on your computer**, so
+a double-click opens the file in proper columns:
+
+- **Windows:** the *List separator* of your region settings (*Settings → Time & language →
+  Language & region → Regional format*). With many European formats this is `;`.
+- **macOS:** `;` if your region writes decimals with a comma (for example `3,5`), else `,`.
+- **Otherwise,** or if it can't be detected, the standard `,`.
+
+The command prints which separator it used. To choose one yourself:
+
+```bash
+yt-playlist-manager youtube-to-csv PLxxxx... my-playlist.csv --delimiter comma
+```
+
+`--delimiter` takes `auto` (the default described above), `comma`, `semicolon`, `tab`,
+`pipe`, or any single character such as `";"`.
+
+`csv-to-youtube` detects `,`, `;`, tab and `|` by itself, so files saved by Excel with any
+of them work. For another separator, give it the same way: `--delimiter ...`. In Excel, use
+**Save As → CSV UTF-8**. Plain "CSV" in Excel is not UTF-8 and is rejected with a clear
+message.
 
 Before changing anything, `csv-to-youtube` refuses the file if a row belongs to another
 playlist or appears twice, a video of the playlist is missing from the file, a new video
@@ -345,6 +365,7 @@ finish.
 | `invalid_grant` / sign-in no longer valid | Delete `youtube-token.json` in the credentials folder and run again to sign in. |
 | Renaming fails with `403 forbidden` | You can only rename videos you uploaded. |
 | Garbled accented letters in Excel | Use **Save As → CSV UTF-8**, not plain CSV. |
+| The whole row is in one Excel column | Excel expects another separator. Export again with `--delimiter semicolon` (or `comma`). |
 
 ## Security
 

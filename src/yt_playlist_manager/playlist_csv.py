@@ -17,7 +17,12 @@
 # https://youtu.be/...), and leave playlistItemId empty. The title can be left empty;
 # if it is filled in and differs from the video's title, the video is renamed (only
 # works for your own videos).
-#   Example:  ;https://youtu.be/dQw4w9WgXcQ;
+#   Example:  ,https://youtu.be/dQw4w9WgXcQ,
+#
+# The separator between the cells: youtube-to-csv writes the one Excel uses on this computer
+# (the Windows "List separator", or ';' on a Mac whose region writes decimals with a comma),
+# and the standard ',' if that cannot be detected. --delimiter chooses another one.
+# csv-to-youtube detects ',', ';', tab and '|' by itself, or takes --delimiter as well.
 #
 # The csv-to-youtube mode validates the whole CSV before changing anything. It stops with an
 # error if a row does not belong to the playlist or appears twice, a video of the
@@ -29,6 +34,7 @@ import io
 import os
 import re
 import shutil
+import sys
 
 from .youtube_common import (loadItemsInPlayList, modifyVideoTitle, reorderPlaylist,
                              insertVideoToPlaylist, loadVideoTitles, isQuotaError)
@@ -40,8 +46,19 @@ REQUIRED_COLUMNS = ["title", "videoId", "playlistItemId"]
 # still has an index column is rejected instead of silently ignoring edited indexes.
 OBSOLETE_COLUMNS = ["index"]
 
-# Semicolon is what Excel expects with Hungarian (and most European) regional settings.
-DEFAULT_DELIMITER = ";"
+# The standard CSV separator, used when the one Excel expects cannot be detected.
+DEFAULT_DELIMITER = ","
+
+# Names accepted by --delimiter, besides the separator character itself.
+DELIMITER_NAMES = {"comma": ",", "semicolon": ";", "tab": "\t", "pipe": "|"}
+
+# --delimiter auto (the default of youtube-to-csv): the separator Excel uses on this computer,
+# so a double-click opens the file in columns. Excel with many European regional settings
+# expects ';' instead of ','.
+AUTO_DELIMITER = "auto"
+
+# The separators csv-to-youtube recognizes by itself when no --delimiter is given.
+DETECTED_DELIMITERS = ",;\t|"
 
 # YouTube rejects titles longer than 100 characters or containing '<' or '>'.
 MAX_TITLE_LENGTH = 100
@@ -69,6 +86,81 @@ def parseVideoId(text):
     return None
 
 
+def windowsListSeparator():
+    # Excel for Windows separates CSV cells with the "List separator" of the Windows region
+    # settings. Returns it, or None if it cannot be read.
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\International") as key:
+            return winreg.QueryValueEx(key, "sList")[0]
+    except (ImportError, OSError):
+        return None
+
+
+def macDecimalSeparator():
+    # Excel for Mac has no list separator setting: it uses ';' where the region writes decimals
+    # with a comma (e.g. 3,5), else ','. Returns the decimal separator of the user's region
+    # (from "defaults read -g AppleLocale", e.g. de_DE), or None if it cannot be found.
+    import locale
+    import subprocess
+    try:
+        appleLocale = subprocess.run(["defaults", "read", "-g", "AppleLocale"], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, universal_newlines=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not appleLocale:
+        return None
+    previous = locale.setlocale(locale.LC_NUMERIC)
+    try:
+        locale.setlocale(locale.LC_NUMERIC, appleLocale.split("@")[0] + ".UTF-8")
+        return locale.localeconv()["decimal_point"]
+    except locale.Error:
+        return None
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, previous)
+
+
+def excelDelimiter(platform=None, windowsSeparator=windowsListSeparator, macDecimal=macDecimalSeparator):
+    # The separator Excel expects on this computer, or the standard ',' if it cannot be detected
+    # (also on Linux, where LibreOffice asks for the separator when it opens a CSV file).
+    platform = sys.platform if platform is None else platform
+    if platform == "win32":
+        separator = windowsSeparator()
+        if separator and len(separator) == 1 and separator not in "\"\r\n":
+            return separator
+    elif platform == "darwin":
+        decimal = macDecimal()
+        if decimal == ",":
+            return ";"
+        if decimal == ".":
+            return ","
+    return DEFAULT_DELIMITER
+
+
+def parseDelimiter(text):
+    # Returns the separator character for a --delimiter value: auto (what Excel uses on this
+    # computer, else ','), a name (comma, semicolon, tab, pipe), "\t" for a tab, or any single
+    # character that cannot be part of the data.
+    if text.strip().lower() == AUTO_DELIMITER:
+        return excelDelimiter()
+    if text.strip().lower() in DELIMITER_NAMES:
+        return DELIMITER_NAMES[text.strip().lower()]
+    if text == "\\t":
+        return "\t"
+    if len(text) == 1 and not text.isalnum() and text not in "\"'\r\n -_":
+        return text
+    raise ValueError("'" + text + "' cannot be a CSV separator. Use auto, comma, semicolon, tab, pipe"
+                     " or a single character such as ','")
+
+
+def delimiterName(delimiter):
+    # The readable name of a separator, for messages ("tab" instead of an invisible character).
+    for name, character in DELIMITER_NAMES.items():
+        if character == delimiter:
+            return name
+    return "'" + delimiter + "'"
+
+
 def titleError(title):
     # Returns the problem with a title, or None if YouTube accepts it.
     if len(title) > MAX_TITLE_LENGTH:
@@ -81,7 +173,10 @@ def titleError(title):
 # ------------------------------------------------
 # youtube-to-csv
 
-def savePlaylistToCsv(playlistId, csvFile, delimiter=DEFAULT_DELIMITER):
+def savePlaylistToCsv(playlistId, csvFile, delimiter=None):
+    # delimiter=None: the separator Excel uses on this computer, else ','.
+    if delimiter is None:
+        delimiter = excelDelimiter()
     items = loadItemsInPlayList(playlistId)
     items = sorted(items, key=lambda x: x["position"])
 
@@ -101,13 +196,15 @@ def savePlaylistToCsv(playlistId, csvFile, delimiter=DEFAULT_DELIMITER):
                 item["id"],
             ])
 
-    print("Saved " + str(len(items)) + " videos of " + playlistId + " to " + csvFile)
+    print("Saved " + str(len(items)) + " videos of " + playlistId + " to " + csvFile
+          + " (separator: " + delimiterName(delimiter) + ")")
 
 
 # ------------------------------------------------
 # csv-to-youtube
 
-def readCsvRows(csvFile):
+def readCsvRows(csvFile, delimiter=None):
+    # delimiter=None: detect the separator from the header line.
     try:
         with open(csvFile, "r", newline="", encoding="utf-8-sig") as f:
             content = f.read()
@@ -119,19 +216,22 @@ def readCsvRows(csvFile):
     if not content.strip():
         raise CsvValidationError(["The CSV file is empty: " + csvFile])
 
-    # Accept the file whether Excel saved it with ';', ',' or tab separators.
-    try:
-        dialect = csv.Sniffer().sniff(content.splitlines()[0], delimiters=";,\t")
-        delimiter = dialect.delimiter
-    except csv.Error:
-        delimiter = DEFAULT_DELIMITER
+    if delimiter is None:
+        # Accept the file whether it was saved with ',', ';', tab or '|' separators.
+        try:
+            dialect = csv.Sniffer().sniff(content.splitlines()[0], delimiters=DETECTED_DELIMITERS)
+            delimiter = dialect.delimiter
+        except csv.Error:
+            delimiter = DEFAULT_DELIMITER
 
     reader = csv.DictReader(io.StringIO(content, newline=""), delimiter=delimiter)
     header = [(name or "").strip() for name in (reader.fieldnames or [])]
     missingColumns = [c for c in REQUIRED_COLUMNS if c not in header]
     if missingColumns:
         raise CsvValidationError(["Missing column(s) in CSV header: " + ", ".join(missingColumns)
-                                  + " (found: " + ", ".join(header) + ")"])
+                                  + " (found: " + ", ".join(header) + "; separator: "
+                                  + delimiterName(delimiter) + ". If the file uses another separator,"
+                                  + " give it with --delimiter)"])
     obsoleteColumns = [c for c in OBSOLETE_COLUMNS if c in header]
     if obsoleteColumns:
         raise CsvValidationError(["The CSV has an old '" + "', '".join(obsoleteColumns) + "' column. "
@@ -285,8 +385,8 @@ def renameVideo(item, newTitle, dryRun, failures):
         failures.append("rename: " + str(item["title"]))
 
 
-def loadCsvToPlaylist(playlistId, csvFile, dryRun=False):
-    rows = readCsvRows(csvFile)
+def loadCsvToPlaylist(playlistId, csvFile, dryRun=False, delimiter=None):
+    rows = readCsvRows(csvFile, delimiter)
     playlistItems = loadItemsInPlayList(playlistId)
 
     entries, renames = validateRows(rows, playlistItems)

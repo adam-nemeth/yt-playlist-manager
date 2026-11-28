@@ -174,6 +174,30 @@ class PlaylistManagerTest(FakeYouTubeTestCase):
         self.assertEqual(self.runCommand("csv-to-youtube", "PL", csvFile), 0)
         self.assertEqual(self.titlesIn("PL"), ["c", "b", "a"])
 
+    def test_youtube_to_csv_uses_the_excel_separator_by_default(self):
+        self.api.addPlaylist("PL", self.addVideos(["a"]))
+        csvFile = os.path.join(self.folder, "pl.csv")
+        self.assertEqual(self.runCommand("youtube-to-csv", "PL", csvFile), 0)
+        with open(csvFile, encoding="utf-8-sig") as f:
+            self.assertEqual(f.readline().strip(), "title;videoId;playlistItemId")
+        self.assertIn("(separator: semicolon)", self.output.getvalue())
+
+    def test_delimiter_option(self):
+        self.api.addPlaylist("PL", self.addVideos(["a", "b"]))
+        csvFile = os.path.join(self.folder, "pl.csv")
+        self.assertEqual(self.runCommand("youtube-to-csv", "PL", csvFile, "--delimiter", "tab"), 0)
+        with open(csvFile, encoding="utf-8-sig") as f:
+            self.assertEqual(f.readline().strip("\r\n"), "title\tvideoId\tplaylistItemId")
+        self.assertEqual(self.runCommand("csv-to-youtube", "PL", csvFile, "--delimiter", "tab"), 0)
+        self.assertEqual(self.runCommand("youtube-to-csv", "PL", csvFile, "--delimiter", "comma"), 0)
+        with open(csvFile, encoding="utf-8-sig") as f:
+            self.assertEqual(f.readline().strip(), "title,videoId,playlistItemId")
+
+    def test_bad_delimiter_is_rejected_before_signing_in(self):
+        with mock.patch("sys.stderr"):
+            self.assertEqual(self.runCommand("youtube-to-csv", "PL", "x.csv", "--delimiter", "xy"), 2)
+        self.authenticate.assert_not_called()
+
     def test_load_invalid_csv_exits_with_1_and_changes_nothing(self):
         self.api.addPlaylist("PL", self.addVideos(["a", "b"]))
         csvFile = os.path.join(self.folder, "pl.csv")

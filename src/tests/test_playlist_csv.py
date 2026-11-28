@@ -10,10 +10,58 @@ import unittest
 
 from helpers import FakeYouTubeTestCase
 from yt_playlist_manager.playlist_csv import (CsvValidationError, parseVideoId, savePlaylistToCsv, loadCsvToPlaylist,
-                          readCsvRows)
+                                              readCsvRows, parseDelimiter)
+# The real detection (FakeYouTubeTestCase replaces it with a fixed separator during each test).
+from yt_playlist_manager.playlist_csv import excelDelimiter
 
 NEW_VIDEO = "newVideo001"     # 11 characters, like a real video ID
 OTHER_VIDEO = "newVideo002"
+
+
+class ExcelDelimiterTest(unittest.TestCase):
+
+    def detect(self, platform, windowsSeparator=None, macDecimal=None):
+        return excelDelimiter(platform, windowsSeparator=lambda: windowsSeparator, macDecimal=lambda: macDecimal)
+
+    def test_windows_uses_the_list_separator_of_the_region_settings(self):
+        self.assertEqual(self.detect("win32", windowsSeparator=";"), ";")
+        self.assertEqual(self.detect("win32", windowsSeparator=","), ",")
+        self.assertEqual(self.detect("win32", windowsSeparator="|"), "|")
+
+    def test_windows_falls_back_to_comma_when_the_setting_is_missing_or_unusable(self):
+        self.assertEqual(self.detect("win32", windowsSeparator=None), ",")
+        self.assertEqual(self.detect("win32", windowsSeparator=""), ",")
+        self.assertEqual(self.detect("win32", windowsSeparator=";;"), ",")
+        self.assertEqual(self.detect("win32", windowsSeparator='"'), ",")
+
+    def test_mac_follows_the_decimal_separator_of_the_region(self):
+        self.assertEqual(self.detect("darwin", macDecimal=","), ";")
+        self.assertEqual(self.detect("darwin", macDecimal="."), ",")
+        self.assertEqual(self.detect("darwin", macDecimal=None), ",")
+
+    def test_linux_uses_comma(self):
+        self.assertEqual(self.detect("linux", windowsSeparator=";", macDecimal=","), ",")
+
+    def test_detection_on_this_computer_gives_one_usable_character(self):
+        separator = excelDelimiter()
+        self.assertEqual(len(separator), 1)
+        self.assertNotIn(separator, "\"\r\n")
+
+
+class ParseDelimiterTest(unittest.TestCase):
+
+    def test_names_and_characters(self):
+        for text, expected in [("comma", ","), ("Semicolon", ";"), ("tab", "\t"), ("pipe", "|"),
+                               (",", ","), (";", ";"), ("\\t", "\t"), ("\t", "\t"), ("|", "|")]:
+            self.assertEqual(parseDelimiter(text), expected, text)
+
+    def test_auto_is_the_excel_separator(self):
+        self.assertEqual(len(parseDelimiter("auto")), 1)
+
+    def test_rejects_what_cannot_separate_cells(self):
+        for text in ["", "ab", "x", "1", '"', "-", " "]:
+            with self.assertRaises(ValueError, msg=repr(text)):
+                parseDelimiter(text)
 
 
 class ParseVideoIdTest(unittest.TestCase):
@@ -164,6 +212,22 @@ class CsvToYoutubeTest(CsvTestCase):
         self.writeRows(list(reversed(rows)), delimiter=",")
         self.assertTrue(loadCsvToPlaylist("PL", self.csvFile))
         self.assertEqual(self.titlesIn("PL"), list(reversed(self.titles)))
+
+    def test_every_separator_round_trips_and_is_detected(self):
+        for delimiter in [",", ";", "\t", "|"]:
+            savePlaylistToCsv("PL", self.csvFile, delimiter=delimiter)
+            with open(self.csvFile, encoding="utf-8-sig") as f:
+                self.assertTrue(f.readline().startswith("title" + delimiter + "videoId"), repr(delimiter))
+            rows = readCsvRows(self.csvFile)
+            self.assertEqual([row["title"] for row in rows], self.titles, repr(delimiter))
+
+    def test_given_separator_overrides_detection(self):
+        # A header without any separator cannot be detected: with the right --delimiter it loads.
+        savePlaylistToCsv("PL", self.csvFile, delimiter="|")
+        self.assertTrue(loadCsvToPlaylist("PL", self.csvFile, delimiter="|"))
+        with self.assertRaises(CsvValidationError) as raised:
+            readCsvRows(self.csvFile, delimiter=",")
+        self.assertIn("--delimiter", str(raised.exception))
 
     def test_dry_run_changes_nothing(self):
         rows = self.savedRows()

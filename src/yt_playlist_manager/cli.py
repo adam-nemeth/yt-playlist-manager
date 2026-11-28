@@ -53,7 +53,8 @@ from google.auth.exceptions import RefreshError
 from . import youtube_common
 from .youtube_common import (sortPlaylist, sortItems, syncToTargetPlaylist, planSync, syncedTargetItems,
                              replaceInTitle)
-from .playlist_csv import CsvValidationError, readCsvRows, savePlaylistToCsv, loadCsvToPlaylist
+from .playlist_csv import (CsvValidationError, readCsvRows, savePlaylistToCsv, loadCsvToPlaylist,
+                           parseDelimiter, AUTO_DELIMITER)
 from .version import __version__
 
 
@@ -93,12 +94,12 @@ def runSyncOrMerge(args):
 
 
 def runYoutubeToCsv(args):
-    savePlaylistToCsv(args.playlistId, args.csvFile)
+    savePlaylistToCsv(args.playlistId, args.csvFile, delimiter=args.delimiter)
 
 
 def runCsvToYoutube(args):
     try:
-        ok = loadCsvToPlaylist(args.playlistId, args.csvFile, dryRun=args.dryRun)
+        ok = loadCsvToPlaylist(args.playlistId, args.csvFile, dryRun=args.dryRun, delimiter=args.delimiter)
     except CsvValidationError as e:
         print("ERROR: the CSV file is invalid, nothing was changed:")
         for error in e.errors:
@@ -125,6 +126,14 @@ def runList(args):
 
 
 # ------------------------------------------------
+
+def delimiterArgument(text):
+    # argparse type of --delimiter: turns "semicolon", ";", "auto" ... into the separator character.
+    try:
+        return parseDelimiter(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
 
 def createParser():
     parser = argparse.ArgumentParser(
@@ -167,11 +176,18 @@ def createParser():
     youtubeToCsvParser = subparsers.add_parser("youtube-to-csv", help="Save the playlist's videos to a CSV file, in playlist order")
     youtubeToCsvParser.add_argument("playlistId", help="ID of the playlist")
     youtubeToCsvParser.add_argument("csvFile", help="CSV file to write")
+    youtubeToCsvParser.add_argument("--delimiter", type=delimiterArgument, default=AUTO_DELIMITER,
+                                    help="Separator between the cells: auto (default: the one Excel uses on this "
+                                         "computer, or ',' if it cannot be detected), comma, semicolon, tab, pipe, "
+                                         "or a single character")
     youtubeToCsvParser.set_defaults(func=runYoutubeToCsv)
 
     csvToYoutubeParser = subparsers.add_parser("csv-to-youtube", help="Rename, add and reorder videos exactly as a CSV file says")
     csvToYoutubeParser.add_argument("playlistId", help="ID of the playlist")
     csvToYoutubeParser.add_argument("csvFile", help="CSV file to read")
+    csvToYoutubeParser.add_argument("--delimiter", type=delimiterArgument, default=None,
+                                    help="Separator between the cells: comma, semicolon, tab, pipe or a single "
+                                         "character (default: detected from the file)")
     csvToYoutubeParser.add_argument("--dry-run", action="store_true", dest="dryRun",
                                     help="Only print what would change, do not modify anything")
     csvToYoutubeParser.set_defaults(func=runCsvToYoutube)
@@ -214,7 +230,7 @@ def main():
     if args.mode == "csv-to-youtube":
         # Read and check the CSV structure before logging in, so a broken file fails fast.
         try:
-            readCsvRows(args.csvFile)
+            readCsvRows(args.csvFile, args.delimiter)
         except (CsvValidationError, OSError) as e:
             print("ERROR: " + str(e))
             sys.exit(1)
