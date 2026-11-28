@@ -1,34 +1,65 @@
-#!/usr/bin/python
 # -*- coding: UTF-8 -*-
 
-# Shared YouTube playlist helper functions (used by PlaylistManager.py).
+# Shared YouTube playlist helper functions (used by cli.py and playlist_csv.py).
 
-import argparse
 import os
 import re
 import sys
 import unicodedata
 
-from apiclient.discovery import build
-from apiclient.errors import HttpError
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_NAME = "yt-playlist-manager"
 
-# The OAuth client of the Google Cloud project (see "Prerequisites" in PlaylistManager.py).
-CLIENT_SECRETS_FILE = os.path.join(SCRIPT_DIR, "client_secret.json")
+# Set this environment variable to keep the credentials in a folder of your choice.
+CONFIG_DIR_VARIABLE = "YT_PLAYLIST_MANAGER_HOME"
 
-# The saved sign-in, next to the scripts regardless of the working directory.
-TOKEN_FILE = os.path.join(SCRIPT_DIR, "youtube-token.json")
+CLIENT_SECRETS_NAME = "client_secret.json"
+TOKEN_NAME = "youtube-token.json"
+
+# Before the tool became a package, the credentials were kept in the src folder of a clone,
+# next to the scripts. That folder is still used if the files are there.
+LEGACY_CONFIG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def findConfigDir(environ=None, osName=None):
+    # Returns the folder of client_secret.json and youtube-token.json, in this order:
+    # the folder in YT_PLAYLIST_MANAGER_HOME, the old src folder of a clone if the files are
+    # there, else the user's config folder (%APPDATA%\yt-playlist-manager on Windows,
+    # ~/.config/yt-playlist-manager on macOS and Linux).
+    environ = os.environ if environ is None else environ
+    osName = os.name if osName is None else osName
+    if environ.get(CONFIG_DIR_VARIABLE):
+        return os.path.abspath(os.path.expanduser(environ[CONFIG_DIR_VARIABLE]))
+    for name in (CLIENT_SECRETS_NAME, TOKEN_NAME):
+        if os.path.exists(os.path.join(LEGACY_CONFIG_DIR, name)):
+            return LEGACY_CONFIG_DIR
+    if osName == "nt" and environ.get("APPDATA"):
+        base = environ["APPDATA"]
+    else:
+        base = environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, APP_NAME)
+
+
+CONFIG_DIR = findConfigDir()
+
+# The OAuth client of your Google Cloud project (see "Setup" in README.md).
+CLIENT_SECRETS_FILE = os.path.join(CONFIG_DIR, CLIENT_SECRETS_NAME)
+
+# The saved sign-in, so later runs do not ask again.
+TOKEN_FILE = os.path.join(CONFIG_DIR, TOKEN_NAME)
 
 MISSING_CLIENT_SECRETS_MESSAGE = """
 ERROR: %s is missing.
 
 It is needed to sign in. Download the OAuth client ID ("Desktop app") of your Google Cloud
 project from https://console.cloud.google.com/apis/credentials and save it under that name.
+(To keep it in another folder, set the """ + CONFIG_DIR_VARIABLE + """ environment variable.)
 """
 
 # Full read/write access to the signed-in user's YouTube account.
@@ -39,10 +70,6 @@ SCOPES = [YOUTUBE_READ_WRITE_SCOPE]
 
 # The authenticated YouTube client, set by authenticate().
 youtube = None
-
-
-def createArgumentParser(description):
-    return argparse.ArgumentParser(description=description)
 
 
 def loadSavedCredentials():
@@ -57,7 +84,11 @@ def loadSavedCredentials():
 
 
 def saveCredentials(credentials):
-    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+    os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+    # The sign-in gives full access to the YouTube account: on macOS and Linux only the
+    # user may read the file (Windows already limits the user's own folders to the user).
+    fileDescriptor = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with open(fileDescriptor, "w", encoding="utf-8") as f:
         f.write(credentials.to_json())
 
 
@@ -430,9 +461,10 @@ def replaceInTitle(playlistId, fromStr, toStr, dryRun=False):
     return failures
 
 
-def planMerge(sourcePlaylistIds, targetPlaylistId):
-    # Works out what merging the source playlists into the target needs, without changing
+def planSync(sourcePlaylistIds, targetPlaylistId, deleteExtra=True):
+    # Works out what syncing the source playlists into the target needs, without changing
     # anything. Returns (target items, items to add, items to delete) and prints the lists.
+    # deleteExtra=False is the merge mode: videos are only added, nothing is deleted.
     # Load source playlists
     sourceItems = []
     for playListId in sourcePlaylistIds:
@@ -442,27 +474,30 @@ def planMerge(sourcePlaylistIds, targetPlaylistId):
     targetItems = loadItemsInPlayList(targetPlaylistId)
 
     itemsToAdd = missingFromTarget(sourceItems, targetItems)
-    # Videos no longer in any source playlist, plus repeated entries of the same video.
-    # missingFromTarget returns one entry per video, so the not-yet-selected
-    # duplicates are added separately.
-    itemsToDelete = missingFromTarget(targetItems, sourceItems)
-    deleteIds = set(item["id"] for item in itemsToDelete)
-    for item in duplicatesInPlaylist(targetItems):
-        if item["id"] not in deleteIds:
-            itemsToDelete.append(item)
-            deleteIds.add(item["id"])
+    itemsToDelete = []
+    if deleteExtra:
+        # Videos no longer in any source playlist, plus repeated entries of the same video.
+        # missingFromTarget returns one entry per video, so the not-yet-selected
+        # duplicates are added separately.
+        itemsToDelete = missingFromTarget(targetItems, sourceItems)
+        deleteIds = set(item["id"] for item in itemsToDelete)
+        for item in duplicatesInPlaylist(targetItems):
+            if item["id"] not in deleteIds:
+                itemsToDelete.append(item)
+                deleteIds.add(item["id"])
 
     print("to add: " + str(len(itemsToAdd)))
     for item in itemsToAdd:
         print("  + " + str(item["title"]))
-    print("to delete: " + str(len(itemsToDelete)))
-    for item in itemsToDelete:
-        print("  - " + str(item["title"]))
+    if deleteExtra:
+        print("to delete: " + str(len(itemsToDelete)))
+        for item in itemsToDelete:
+            print("  - " + str(item["title"]))
     return targetItems, itemsToAdd, itemsToDelete
 
 
-def mergedTargetItems(targetPlaylistId, targetItems, itemsToAdd, itemsToDelete):
-    # What the target playlist will contain after the merge (deletions removed, additions at
+def syncedTargetItems(targetPlaylistId, targetItems, itemsToAdd, itemsToDelete):
+    # What the target playlist will contain after the sync (deletions removed, additions at
     # the end), used by the dry run to show the sort that would follow.
     deleteIds = set(item["id"] for item in itemsToDelete)
     kept = [item for item in sorted(targetItems, key=lambda x: x["position"]) if item["id"] not in deleteIds]
@@ -471,18 +506,18 @@ def mergedTargetItems(targetPlaylistId, targetItems, itemsToAdd, itemsToDelete):
     return [dict(item, position=position) for position, item in enumerate(kept + added)]
 
 
-def mergeToTargetPlaylist(sourcePlaylistIds, targetPlaylistId):
+def syncToTargetPlaylist(sourcePlaylistIds, targetPlaylistId, deleteExtra=True):
     # Makes the target playlist contain exactly the videos of the source playlists, once each:
     # missing videos are added, and videos that are in none of the sources (also ones added
     # to the target by hand) and repeated entries are deleted from the target.
+    # With deleteExtra=False (the merge mode) the missing videos are only added: every video
+    # already in the target stays.
     # Returns the titles of the videos that could not be added or deleted.
-    targetItems, itemsToAdd, itemsToDelete = planMerge(sourcePlaylistIds, targetPlaylistId)
+    targetItems, itemsToAdd, itemsToDelete = planSync(sourcePlaylistIds, targetPlaylistId, deleteExtra)
 
-    # Synchronize with target
-    # clearPlaylist(targetPlaylistId)
     failures = deleteItemsFromPlaylist(targetPlaylistId, itemsToDelete)
     failures = failures + addItemsToPlaylist(targetPlaylistId, itemsToAdd)
 
-    # The target playlist is sorted once by the caller (PlaylistManager.py merge),
+    # The target playlist is sorted once by the caller (the sync and merge modes in cli.py),
     # so it is not sorted here as well.
     return failures

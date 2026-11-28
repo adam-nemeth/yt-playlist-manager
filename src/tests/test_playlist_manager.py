@@ -1,6 +1,6 @@
 # -*- coding: UTF-8 -*-
 
-# End-to-end tests of the PlaylistManager.py command line, run against a FakeYouTube
+# End-to-end tests of the command line (yt_playlist_manager/cli.py and the src/PlaylistManager.py launcher), run against a FakeYouTube
 # (the sign-in is skipped, everything else runs as with a real YouTube account).
 
 import os
@@ -12,12 +12,12 @@ import unittest
 from unittest import mock
 
 import httplib2
-from apiclient.errors import HttpError
+from googleapiclient.errors import HttpError
 from google.auth.exceptions import RefreshError
 
 from helpers import FakeYouTubeTestCase
-import youtube_common
-import PlaylistManager
+from yt_playlist_manager import youtube_common
+from yt_playlist_manager import cli as PlaylistManager
 
 
 class PlaylistManagerTest(FakeYouTubeTestCase):
@@ -55,12 +55,12 @@ class PlaylistManagerTest(FakeYouTubeTestCase):
         self.assertEqual(self.titlesIn("P1"), ["b", "a"])
         self.assertEqual(self.titlesIn("P2"), ["z", "y"])
 
-    def test_merge(self):
+    def test_sync(self):
         a, b, c = self.addVideos(["a", "b", "c"])
         self.api.addPlaylist("NEW", [c, a])
         self.api.addPlaylist("OLD", [b])
         self.api.addPlaylist("T", [])
-        code = self.runCommand("merge", "--target", "T", "--sources", "NEW", "OLD",
+        code = self.runCommand("sync", "--target", "T", "--sources", "NEW", "OLD",
                                "--sort-first", "NEW", "--reverse")
         self.assertEqual(code, 0)
         self.assertEqual(self.titlesIn("NEW"), ["a", "c"])
@@ -73,12 +73,12 @@ class PlaylistManagerTest(FakeYouTubeTestCase):
         self.assertEqual(self.api.calls, [])
         self.assertIn("[dry-run] Move 1/1: would move 'a' to 0", self.output.getvalue())
 
-    def test_merge_dry_run_shows_everything_and_changes_nothing(self):
+    def test_sync_dry_run_shows_everything_and_changes_nothing(self):
         a, b, c, x = self.addVideos(["a", "b", "c", "x"])
         self.api.addPlaylist("NEW", [c, a])
         self.api.addPlaylist("OLD", [b])
         self.api.addPlaylist("T", [x, a])
-        code = self.runCommand("merge", "--target", "T", "--sources", "NEW", "OLD",
+        code = self.runCommand("sync", "--target", "T", "--sources", "NEW", "OLD",
                                "--sort-first", "NEW", "--dry-run")
         self.assertEqual(code, 0)
         self.assertEqual(self.api.calls, [])
@@ -88,38 +88,77 @@ class PlaylistManagerTest(FakeYouTubeTestCase):
         self.assertIn("  + c", output)
         self.assertIn("  + b", output)
         self.assertIn("  - x", output)
-        # After the merge T would be: a, c, b -> sorted a, b, c: one move ("b" to position 1).
+        # After the sync T would be: a, c, b -> sorted a, b, c: one move ("b" to position 1).
         self.assertIn("2 of 3 items in order, 1 to move.", output)
         self.assertIn("would move 'b' to 1", output)
 
-    def test_merge_dry_run_plan_matches_the_real_merge(self):
+    def test_merge_adds_missing_videos_and_deletes_nothing(self):
+        a, b, c, handAdded = self.addVideos(["a", "b", "c", "hand added"])
+        self.api.addPlaylist("S1", [c, a])
+        self.api.addPlaylist("S2", [b, a])
+        # The target has a video in no source, and a repeated entry: merge keeps both.
+        self.api.addPlaylist("T", [handAdded, a, a])
+        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S1", "S2"), 0)
+        self.assertEqual(self.titlesIn("T"), ["a", "a", "b", "c", "hand added"])
+        self.assertEqual(self.api.countCalls("delete"), 0)
+        self.assertNotIn("to delete", self.output.getvalue())
+
+    def test_merge_dry_run_changes_nothing(self):
+        a, b, handAdded = self.addVideos(["a", "b", "hand added"])
+        self.api.addPlaylist("S", [b, a])
+        self.api.addPlaylist("T", [handAdded])
+        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S", "--dry-run"), 0)
+        self.assertEqual(self.api.calls, [])
+        output = self.output.getvalue()
+        self.assertIn("  + a", output)
+        self.assertIn("  + b", output)
+        self.assertIn("[dry-run] Sorting T after the merge:", output)
+        # After the merge T would be: hand added, b, a -> sorted a, b, hand added.
+        self.assertIn("would move 'a' to 0", output)
+
+    def test_second_merge_changes_nothing(self):
+        a, b = self.addVideos(["a", "b"])
+        self.api.addPlaylist("S", [b, a])
+        self.api.addPlaylist("T", [])
+        self.runCommand("merge", "--target", "T", "--sources", "S")
+        callsAfterFirstMerge = len(self.api.calls)
+        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S"), 0)
+        writes = [call for call in self.api.calls[callsAfterFirstMerge:] if call[0] in ("insert", "delete", "update")]
+        self.assertEqual(writes, [])
+
+    def test_help_explains_sync_and_merge(self):
+        helpText = " ".join(PlaylistManager.createParser().format_help().split())
+        self.assertIn("like merge, but the target ends up with exactly the videos", helpText)
+        self.assertIn("nothing is deleted", helpText)
+
+    def test_sync_dry_run_plan_matches_the_real_sync(self):
         videoIds = self.addVideos(["Video %02d" % n for n in range(20)])
         self.api.addPlaylist("S1", videoIds[0:12:2])
         self.api.addPlaylist("S2", videoIds[5:20:3])
         self.api.addPlaylist("T", videoIds[10:20] + videoIds[3:6])
-        self.runCommand("merge", "--target", "T", "--sources", "S1", "S2", "--dry-run")
+        self.runCommand("sync", "--target", "T", "--sources", "S1", "S2", "--dry-run")
         plannedMoves = self.output.getvalue().count("[dry-run] Move ")
-        self.runCommand("merge", "--target", "T", "--sources", "S1", "S2")
+        self.runCommand("sync", "--target", "T", "--sources", "S1", "S2")
         self.assertEqual(self.api.countCalls("update"), plannedMoves)
 
-    def test_merge_continues_past_a_deleted_video_and_exits_with_2(self):
+    def test_sync_continues_past_a_deleted_video_and_exits_with_2(self):
         a, b, gone = self.addVideos(["a", "b", "gone"])
         self.api.addPlaylist("S", [a, gone, b])
         self.api.addPlaylist("T", [])
         self.api.failInsertFor.add(gone)
-        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S"), 2)
+        self.assertEqual(self.runCommand("sync", "--target", "T", "--sources", "S"), 2)
         self.assertEqual(self.titlesIn("T"), ["a", "b"])
         self.assertIn("could not be added or deleted", self.output.getvalue())
 
-    def test_merge_stops_when_the_quota_is_used_up(self):
+    def test_sync_stops_when_the_quota_is_used_up(self):
         a, b = self.addVideos(["a", "b"])
         self.api.addPlaylist("S", [a, b])
         self.api.addPlaylist("T", [])
         self.api.writesLeft = 1
-        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S"), 3)
+        self.assertEqual(self.runCommand("sync", "--target", "T", "--sources", "S"), 3)
         self.assertIn("quota is used up", self.output.getvalue())
         self.api.writesLeft = None
-        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S"), 0)
+        self.assertEqual(self.runCommand("sync", "--target", "T", "--sources", "S"), 0)
         self.assertEqual(sorted(self.titlesIn("T")), ["a", "b"])
 
     def test_save_edit_load(self):
@@ -215,6 +254,18 @@ class PlaylistManagerTest(FakeYouTubeTestCase):
     def test_unknown_mode_is_rejected(self):
         with mock.patch("sys.stderr"):
             self.assertEqual(self.runCommand("export", "PL", "x.csv"), 2)
+
+    def test_version(self):
+        from yt_playlist_manager import __version__
+        self.assertEqual(self.runCommand("--version"), 0)
+        self.assertEqual(self.output.getvalue().strip(), "yt-playlist-manager " + __version__)
+
+    def test_runs_as_python_module(self):
+        srcFolder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        result = subprocess.run([sys.executable, "-m", "yt_playlist_manager", "--version"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=srcFolder)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertTrue(result.stdout.decode("utf-8").startswith("yt-playlist-manager "))
 
 
 if __name__ == "__main__":

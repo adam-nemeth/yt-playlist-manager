@@ -1,0 +1,247 @@
+# -*- coding: UTF-8 -*-
+
+# Command line of yt-playlist-manager. One command, several modes:
+#
+#   sort            Sort playlist(s) by video title
+#                     yt-playlist-manager sort <playlistId> [<playlistId> ...] [--reverse] [--dry-run]
+#
+#   sync            Synchronize all videos of several source playlists into a target
+#                   playlist, then sort the target playlist by video title.
+#                   The target ends up with exactly the videos of the sources: a video that is
+#                   in none of the sources is DELETED from the target, also one you added to
+#                   the target by hand. Repeated entries of the same video are deleted too.
+#                     yt-playlist-manager sync --target <targetPlaylistId> --sources <id1> <id2> ...
+#                                              [--sort-first <id> ...] [--reverse] [--dry-run]
+#
+#   merge           Like sync, but only adds: the videos of the source playlists that are missing
+#                   from the target are added, every video already in the target stays (also
+#                   repeated entries), then the target is sorted. Same options as sync.
+#                     yt-playlist-manager merge --target <targetPlaylistId> --sources <id1> <id2> ...
+#
+#   youtube-to-csv  Save the videos of a playlist to a CSV file, one row per video, in playlist
+#                   order (an existing CSV file is kept as <csvFile>.bak)
+#                     yt-playlist-manager youtube-to-csv <playlistId> <csvFile>
+#
+#   csv-to-youtube  Rename videos, add new videos and move them to new positions exactly as an
+#                   edited CSV file says (the order of the rows sets the order of the videos).
+#                   To add a video, insert a row with a videoId or YouTube link where the video
+#                   should be, and leave playlistItemId empty.
+#                     yt-playlist-manager csv-to-youtube <playlistId> <csvFile> [--dry-run]
+#
+#   replace         Find and replace a text in the titles of a playlist's videos: every place the
+#                   text appears is replaced, the rest of the title stays as it is
+#                     yt-playlist-manager replace <playlistId> <fromText> <toText> [--dry-run]
+#
+#   list            List the playlists of your channel (ID, video count, title)
+#                     yt-playlist-manager list [<titleFilter>]
+#
+# --dry-run (sort, sync, merge, csv-to-youtube, replace) only prints what would change.
+#
+# Exit codes: 0 = done, 1 = invalid CSV file or arguments (nothing changed), 2 = some videos could not be
+# changed (the rest is done), 3 = YouTube API error (e.g. daily quota used up; run again later).
+#
+# The same command runs as "python -m yt_playlist_manager" or, in a clone without installing,
+# as "python src/PlaylistManager.py". See README.md for the setup (Google API credentials) and
+# the full guide.
+
+import argparse
+import sys
+
+from googleapiclient.errors import HttpError
+from google.auth.exceptions import RefreshError
+
+from . import youtube_common
+from .youtube_common import (sortPlaylist, sortItems, syncToTargetPlaylist, planSync, syncedTargetItems,
+                             replaceInTitle)
+from .playlist_csv import CsvValidationError, readCsvRows, savePlaylistToCsv, loadCsvToPlaylist
+from .version import __version__
+
+
+# ------------------------------------------------
+# modes
+
+def runSort(args):
+    for playlistId in args.playlistIds:
+        sortPlaylist(playlistId, reverse=args.reverse, dryRun=args.dryRun)
+
+
+def runSyncOrMerge(args):
+    # sync and merge differ only in args.deleteExtra: sync also deletes the target's videos
+    # that are in none of the sources, merge only adds.
+    for playlistId in args.sortFirst:
+        sortPlaylist(playlistId, reverse=False, dryRun=args.dryRun)
+
+    sourcePlaylistIds = args.sources
+    targetPlaylistId = args.target
+
+    if args.dryRun:
+        # Show the additions, deletions and the sort that would follow, without changing anything.
+        targetItems, itemsToAdd, itemsToDelete = planSync(sourcePlaylistIds, targetPlaylistId, args.deleteExtra)
+        print("[dry-run] Sorting " + targetPlaylistId + " after the " + args.mode + ":")
+        sortItems(syncedTargetItems(targetPlaylistId, targetItems, itemsToAdd, itemsToDelete),
+                  reverse=args.reverse, dryRun=True)
+        return
+
+    failures = syncToTargetPlaylist(sourcePlaylistIds, targetPlaylistId, args.deleteExtra)
+    sortPlaylist(targetPlaylistId, reverse=args.reverse)
+
+    if failures:
+        print(str(len(failures)) + " video(s) could not be added or deleted:")
+        for title in failures:
+            print("  " + title)
+        sys.exit(2)
+
+
+def runYoutubeToCsv(args):
+    savePlaylistToCsv(args.playlistId, args.csvFile)
+
+
+def runCsvToYoutube(args):
+    try:
+        ok = loadCsvToPlaylist(args.playlistId, args.csvFile, dryRun=args.dryRun)
+    except CsvValidationError as e:
+        print("ERROR: the CSV file is invalid, nothing was changed:")
+        for error in e.errors:
+            print("  " + error)
+        sys.exit(1)
+    if not ok:
+        sys.exit(2)
+
+
+def runReplace(args):
+    failures = replaceInTitle(args.playlistId, args.fromText, args.toText, dryRun=args.dryRun)
+    if failures:
+        print(str(len(failures)) + " video(s) could not be renamed:")
+        for title in failures:
+            print("  " + title)
+        sys.exit(2)
+
+
+def runList(args):
+    for playlist in youtube_common.loadMyPlaylists():
+        if args.filter and args.filter.lower() not in playlist["title"].lower():
+            continue
+        print(playlist["id"] + "\t" + str(playlist["itemCount"]) + "\t" + playlist["title"])
+
+
+# ------------------------------------------------
+
+def createParser():
+    parser = argparse.ArgumentParser(
+        prog="yt-playlist-manager",
+        description="Sort, sync, bulk-rename and spreadsheet-edit your YouTube playlists.",
+        epilog="Credentials folder: " + youtube_common.CONFIG_DIR
+               + " (change it with the " + youtube_common.CONFIG_DIR_VARIABLE + " environment variable)")
+    parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
+    subparsers = parser.add_subparsers(dest="mode", required=True, metavar="mode")
+
+    sortParser = subparsers.add_parser("sort", help="Sort playlist(s) by video title")
+    sortParser.add_argument("playlistIds", nargs="+", metavar="playlistId",
+                            help="ID of the playlist(s) to sort")
+    sortParser.add_argument("--reverse", action="store_true",
+                            help="Sort in reverse (descending) order")
+    sortParser.add_argument("--dry-run", action="store_true", dest="dryRun",
+                            help="Only print the moves, do not change anything")
+    sortParser.set_defaults(func=runSort)
+
+    syncHelp = ("Keep a target playlist in sync with several source playlists: like merge, but the target "
+                "ends up with exactly the videos of the sources (videos in no source are deleted from it), "
+                "then it is sorted")
+    mergeHelp = ("Merge several source playlists into a target playlist: add the videos that are missing "
+                 "from it (nothing is deleted), then sort it")
+    for mode, modeHelp, deleteExtra in (("sync", syncHelp, True), ("merge", mergeHelp, False)):
+        modeParser = subparsers.add_parser(mode, help=modeHelp, description=modeHelp + ".")
+        modeParser.add_argument("--target", required=True,
+                                help="ID of the target playlist")
+        modeParser.add_argument("--sources", nargs="+", required=True, metavar="playlistId",
+                                help="IDs of the source playlists")
+        modeParser.add_argument("--sort-first", nargs="*", default=[], metavar="playlistId", dest="sortFirst",
+                                help="Playlists (e.g. new ones) to sort in ascending order before the " + mode)
+        modeParser.add_argument("--reverse", action="store_true",
+                                help="Final sort of the target playlist in reverse (descending) order")
+        modeParser.add_argument("--dry-run", action="store_true", dest="dryRun",
+                                help="Only print what would be added" + (", deleted" if deleteExtra else "")
+                                     + " and moved, do not change anything")
+        modeParser.set_defaults(func=runSyncOrMerge, deleteExtra=deleteExtra)
+
+    youtubeToCsvParser = subparsers.add_parser("youtube-to-csv", help="Save the playlist's videos to a CSV file, in playlist order")
+    youtubeToCsvParser.add_argument("playlistId", help="ID of the playlist")
+    youtubeToCsvParser.add_argument("csvFile", help="CSV file to write")
+    youtubeToCsvParser.set_defaults(func=runYoutubeToCsv)
+
+    csvToYoutubeParser = subparsers.add_parser("csv-to-youtube", help="Rename, add and reorder videos exactly as a CSV file says")
+    csvToYoutubeParser.add_argument("playlistId", help="ID of the playlist")
+    csvToYoutubeParser.add_argument("csvFile", help="CSV file to read")
+    csvToYoutubeParser.add_argument("--dry-run", action="store_true", dest="dryRun",
+                                    help="Only print what would change, do not modify anything")
+    csvToYoutubeParser.set_defaults(func=runCsvToYoutube)
+
+    replaceParser = subparsers.add_parser("replace", help="Find and replace a text in the video titles of a playlist "
+                                                          "(only the matching text changes, the rest of the title stays)")
+    replaceParser.add_argument("playlistId", help="ID of the playlist")
+    replaceParser.add_argument("fromText", help="Text to replace")
+    replaceParser.add_argument("toText", help="Replacement text (can be \"\" to remove)")
+    replaceParser.add_argument("--dry-run", action="store_true", dest="dryRun",
+                               help="Only print what would change, do not modify anything")
+    replaceParser.set_defaults(func=runReplace)
+
+    listParser = subparsers.add_parser("list", help="List the playlists of your channel (ID, video count, title)")
+    listParser.add_argument("filter", nargs="?", default="",
+                            help="Only show playlists whose title contains this text")
+    listParser.set_defaults(func=runList)
+
+    return parser
+
+
+def useUtf8Output():
+    # When the output goes to a file or a pipe (e.g. "MyPlaylists.cmd > log.txt"),
+    # Windows Python writes cp1252, which has no 'ő' or 'ű': the first such title would crash
+    # the run. UTF-8 can write every title; "replace" keeps any unexpected case from crashing.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def main():
+    useUtf8Output()
+    args = createParser().parse_args()
+
+    if args.mode == "replace" and not args.fromText:
+        # An empty search text would insert toText between every character of every title.
+        print("ERROR: the text to replace must not be empty.")
+        sys.exit(1)
+
+    if args.mode == "csv-to-youtube":
+        # Read and check the CSV structure before logging in, so a broken file fails fast.
+        try:
+            readCsvRows(args.csvFile)
+        except (CsvValidationError, OSError) as e:
+            print("ERROR: " + str(e))
+            sys.exit(1)
+
+    youtube_common.authenticate(args)
+    try:
+        args.func(args)
+    except HttpError as e:
+        # E.g. the daily API quota is used up (quotaExceeded) or the playlist does not exist.
+        # The work done so far stays on YouTube; running the same command again continues it.
+        print("ERROR: YouTube API request failed: " + str(e))
+        if "quotaExceeded" in str(e):
+            print("The daily YouTube API quota is used up (it resets at midnight Pacific time).")
+        if "manualSortRequired" in str(e):
+            print("The playlist is sorted automatically by YouTube. In YouTube Studio set the"
+                  " playlist's ordering to 'Manual', then try again.")
+        print("The playlist may be partly updated. Run the same command again to continue.")
+        sys.exit(3)
+    except RefreshError as e:
+        # The sign-in stopped working during the run (e.g. access was revoked meanwhile).
+        print("ERROR: the YouTube sign-in is no longer valid: " + str(e))
+        print("Delete " + youtube_common.TOKEN_FILE + " and run the same command again to sign in.")
+        print("The playlist may be partly updated; the next run continues the work.")
+        sys.exit(3)
+
+    print("END")
+
+
+if __name__ == "__main__":
+    main()

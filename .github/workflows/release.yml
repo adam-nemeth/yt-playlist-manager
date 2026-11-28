@@ -1,0 +1,61 @@
+name: Release
+
+# Runs when a release tag made by tools/release.py is pushed, e.g. v2026.11.28.1.
+on:
+  push:
+    tags:
+      - "v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+
+      - name: Check that the version in the code matches the tag
+        run: |
+          VERSION=$(python -c "import sys; sys.path.insert(0, 'src'); from yt_playlist_manager.version import __version__; print(__version__)")
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "src/yt_playlist_manager/version.py says $VERSION, but the tag is $GITHUB_REF_NAME. Make releases with tools/release.py."
+            exit 1
+          fi
+
+      - name: Run tests
+        run: |
+          pip install -r src/requirements.txt
+          (cd src/tests && python -m unittest discover -s . -p "test_*.py")
+
+      - name: Build the package
+        run: |
+          pip install build
+          python -m build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  github-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

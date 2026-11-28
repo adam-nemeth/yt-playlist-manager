@@ -1,6 +1,6 @@
 # -*- coding: UTF-8 -*-
 
-# Shared test setup: makes the scripts in src importable and connects them to a FakeYouTube.
+# Shared test setup: makes the yt_playlist_manager package in src importable and connects it to a FakeYouTube.
 
 import contextlib
 import io
@@ -12,7 +12,7 @@ SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-import youtube_common  # noqa: E402
+from yt_playlist_manager import youtube_common  # noqa: E402
 from fake_youtube import FakeYouTube  # noqa: E402
 
 

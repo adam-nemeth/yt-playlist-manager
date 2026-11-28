@@ -1,7 +1,6 @@
-#!/usr/bin/python
 # -*- coding: UTF-8 -*-
 
-# CSV functions, used by the "youtube-to-csv" and "csv-to-youtube" modes of PlaylistManager.py.
+# CSV functions, used by the "youtube-to-csv" and "csv-to-youtube" modes (see cli.py).
 # Saves the videos of a YouTube playlist to a CSV file, or loads an edited
 # CSV file back to the playlist (renames videos, adds new videos and moves them to new positions).
 #
@@ -31,8 +30,8 @@ import os
 import re
 import shutil
 
-from youtube_common import (loadItemsInPlayList, modifyVideoTitle, reorderPlaylist,
-                            insertVideoToPlaylist, loadVideoTitles, isQuotaError)
+from .youtube_common import (loadItemsInPlayList, modifyVideoTitle, reorderPlaylist,
+                             insertVideoToPlaylist, loadVideoTitles, isQuotaError)
 
 COLUMNS = ["title", "videoId", "playlistItemId"]
 REQUIRED_COLUMNS = ["title", "videoId", "playlistItemId"]

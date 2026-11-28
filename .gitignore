@@ -1,5 +1,6 @@
 # Secrets: together these give full access to the YouTube account. Never commit them.
 client_secret.json
+client_secret*.json
 youtube-token.json
 youtube-oauth2.json
 
@@ -7,9 +8,27 @@ youtube-oauth2.json
 *.csv
 *.csv.bak
 
+# Logs of runs (e.g. "SyncPlaylists.cmd > log.txt")
+*.log
+
 # Python
 __pycache__/
 *.pyc
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
 
 # IDE settings
 .idea/
+.vscode/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

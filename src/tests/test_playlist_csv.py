@@ -1,6 +1,6 @@
 # -*- coding: UTF-8 -*-
 
-# Tests of youtube-to-csv / csv-to-youtube (playlist_csv.py), run against a FakeYouTube.
+# Tests of youtube-to-csv / csv-to-youtube (yt_playlist_manager/playlist_csv.py), run against a FakeYouTube.
 
 import csv
 import os
@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from helpers import FakeYouTubeTestCase
-from playlist_csv import (CsvValidationError, parseVideoId, savePlaylistToCsv, loadCsvToPlaylist,
+from yt_playlist_manager.playlist_csv import (CsvValidationError, parseVideoId, savePlaylistToCsv, loadCsvToPlaylist,
                           readCsvRows)
 
 NEW_VIDEO = "newVideo001"     # 11 characters, like a real video ID

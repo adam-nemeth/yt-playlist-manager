@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yt-playlist-manager"
+dynamic = ["version"]
+description = "Sort YouTube playlists alphabetically, sync many playlists into one, bulk-rename video titles and edit playlists in Excel, from the command line."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Adam Nemeth" }]
+requires-python = ">=3.11"
+dependencies = [
+    "google-api-python-client>=2.100",
+    "google-auth>=2.20",
+    "google-auth-httplib2>=0.2",
+    "google-auth-oauthlib>=1.0",
+]
+keywords = [
+    "youtube", "youtube-api", "youtube-data-api", "playlist", "playlist-manager",
+    "sort", "alphabetical", "merge", "sync", "bulk-rename", "csv", "excel", "cli",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Utilities",
+    # Not published to PyPI: PyPI refuses any upload with this classifier.
+    "Private :: Do Not Upload",
+]
+
+[project.urls]
+Homepage = "https://github.com/adam-nemeth/yt-playlist-manager"
+Documentation = "https://github.com/adam-nemeth/yt-playlist-manager#readme"
+Issues = "https://github.com/adam-nemeth/yt-playlist-manager/issues"
+Changelog = "https://github.com/adam-nemeth/yt-playlist-manager/blob/main/CHANGELOG.md"
+
+[project.scripts]
+yt-playlist-manager = "yt_playlist_manager.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "yt_playlist_manager.version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["yt_playlist_manager*"]

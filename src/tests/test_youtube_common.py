@@ -1,6 +1,6 @@
 # -*- coding: UTF-8 -*-
 
-# Tests of the playlist functions in youtube_common.py, run against a FakeYouTube.
+# Tests of the playlist functions in yt_playlist_manager/youtube_common.py, run against a FakeYouTube.
 
 import contextlib
 import datetime
@@ -17,9 +17,9 @@ from google.oauth2.credentials import Credentials
 
 from helpers import FakeYouTubeTestCase
 from fake_youtube import FakeYouTube
-import youtube_common
-from youtube_common import (getSortKeyOfVideo, planReorder, reorderPlaylist, sortPlaylist,
-                            mergeToTargetPlaylist, modifyVideoTitle, replaceInTitle,
+from yt_playlist_manager import youtube_common
+from yt_playlist_manager.youtube_common import (getSortKeyOfVideo, planReorder, reorderPlaylist, sortPlaylist,
+                            syncToTargetPlaylist, modifyVideoTitle, replaceInTitle,
                             loadItemsInPlayList)
 
 
@@ -124,26 +124,26 @@ class SortPlaylistTest(FakeYouTubeTestCase):
         self.assertEqual(self.titlesIn("PL")[0], "Video 000")
 
 
-class MergeTest(FakeYouTubeTestCase):
+class SyncTest(FakeYouTubeTestCase):
 
     def test_adds_missing_once_and_removes_stale_and_duplicates(self):
         a, b, c, x = self.addVideos(["a", "b", "c", "x"])
         self.api.addPlaylist("S1", [a, b])
         self.api.addPlaylist("S2", [b, c])              # b is in both sources
         self.api.addPlaylist("T", [a, a, x])            # a twice, x not in any source
-        mergeToTargetPlaylist(["S1", "S2", "S1"], "T")  # S1 listed twice
+        syncToTargetPlaylist(["S1", "S2", "S1"], "T")  # S1 listed twice
         self.assertEqual(sorted(self.api.videoIdsIn("T")), sorted([a, b, c]))
         self.assertEqual(self.api.countCalls("insert"), 2)
         self.assertEqual(self.api.countCalls("delete"), 2)
 
-    def test_second_merge_changes_nothing(self):
+    def test_second_sync_changes_nothing(self):
         a, b = self.addVideos(["a", "b"])
         self.api.addPlaylist("S1", [a, b])
         self.api.addPlaylist("T", [])
-        mergeToTargetPlaylist(["S1"], "T")
-        callsAfterFirstMerge = len(self.api.calls)
-        mergeToTargetPlaylist(["S1"], "T")
-        self.assertEqual(len(self.api.calls), callsAfterFirstMerge)
+        syncToTargetPlaylist(["S1"], "T")
+        callsAfterFirstSync = len(self.api.calls)
+        syncToTargetPlaylist(["S1"], "T")
+        self.assertEqual(len(self.api.calls), callsAfterFirstSync)
 
 
 class RenameTest(FakeYouTubeTestCase):
@@ -285,6 +285,45 @@ class AuthenticateTest(unittest.TestCase):
                 youtube_common.signIn()
         self.assertEqual(raised.exception.code, 1)
         self.assertIn("none.json is missing", self.output.getvalue())
+
+    def test_sign_in_creates_the_credentials_folder(self):
+        newFolderToken = os.path.join(self.folder, "new", "folder", "youtube-token.json")
+        with mock.patch.object(youtube_common, "TOKEN_FILE", newFolderToken):
+            self.authenticate()
+        self.assertTrue(os.path.exists(newFolderToken))
+
+
+class ConfigDirTest(unittest.TestCase):
+
+    def setUp(self):
+        # An empty stand-in for the old src folder, so a real client_secret.json there does not count.
+        self.legacyFolder = tempfile.mkdtemp()
+        self.patch = mock.patch.object(youtube_common, "LEGACY_CONFIG_DIR", self.legacyFolder)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        shutil.rmtree(self.legacyFolder)
+
+    def test_environment_variable_wins(self):
+        folder = youtube_common.findConfigDir({"YT_PLAYLIST_MANAGER_HOME": self.legacyFolder + "/mine",
+                                               "APPDATA": "C:/AppData"}, "nt")
+        self.assertEqual(folder, os.path.abspath(self.legacyFolder + "/mine"))
+
+    def test_windows_uses_appdata(self):
+        folder = youtube_common.findConfigDir({"APPDATA": "C:/Users/me/AppData/Roaming"}, "nt")
+        self.assertEqual(folder, os.path.join("C:/Users/me/AppData/Roaming", "yt-playlist-manager"))
+
+    def test_macos_and_linux_use_xdg_config_home_or_dot_config(self):
+        self.assertEqual(youtube_common.findConfigDir({"XDG_CONFIG_HOME": "/xdg"}, "posix"),
+                         os.path.join("/xdg", "yt-playlist-manager"))
+        self.assertEqual(youtube_common.findConfigDir({}, "posix"),
+                         os.path.join(os.path.expanduser("~"), ".config", "yt-playlist-manager"))
+
+    def test_old_src_folder_is_kept_when_the_credentials_are_there(self):
+        with open(os.path.join(self.legacyFolder, "client_secret.json"), "w") as f:
+            f.write("{}")
+        self.assertEqual(youtube_common.findConfigDir({"APPDATA": "C:/AppData"}, "nt"), self.legacyFolder)
 
 
 if __name__ == "__main__":

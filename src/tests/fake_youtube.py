@@ -11,7 +11,7 @@
 import copy
 
 import httplib2
-from apiclient.errors import HttpError
+from googleapiclient.errors import HttpError
 
 
 def quotaExceededError():
