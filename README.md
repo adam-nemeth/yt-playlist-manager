@@ -30,11 +30,13 @@ credentials, and nothing is sent anywhere else.
 | `youtube-to-csv` | **Export a YouTube playlist to CSV** (Excel, LibreOffice, Google Sheets), one row per video, in playlist order. |
 | `csv-to-youtube` | **Edit a playlist in a spreadsheet:** reorder rows, rename titles or add videos, and apply it all back to YouTube at once. |
 | `replace` | **Bulk-rename video titles:** find and replace a piece of text in the titles of a playlist's videos. Only the matching text changes, the rest of each title stays. |
+| `clean` | **Remove "Deleted video" and "Private video" entries** from a playlist. |
 | `list` | List your playlists with their IDs and video counts. |
 
-- **Dry run.** `--dry-run` prints exactly what would change, without changing anything.
-- **Saves your API quota.** Moves are planned first. Each video is moved at most once, and videos already in place are not touched.
-- **Safe to run again.** If a run stops halfway (quota used up, network error), run the same command again and it carries on.
+- **IDs or links.** Wherever a playlist is expected, paste its ID or its YouTube link.
+- **Dry run.** `--dry-run` prints exactly what would change, and how much of the daily API quota the real run needs, without changing anything.
+- **Saves your API quota.** Moves are planned first. Each video is moved at most once, and videos already in place are not touched. Every run ends with the quota it used.
+- **Safe to run again.** Temporary YouTube errors are retried automatically. If a run still stops halfway (quota used up, network down), run the same command again and it carries on.
 - **Checks before it changes anything.** `csv-to-youtube` checks the whole file first.
 - **Natural sort order.** Sorting ignores case, puts accented letters next to their base letter (`a, á, b`), and compares numbers by value.
 
@@ -51,6 +53,7 @@ Loaded 5 videos of PLitalyTrip
 [dry-run] Move 2/4: would move 'day 1 - Rome' to 1
 [dry-run] Move 3/4: would move 'Day 2 - Florence' to 2
 [dry-run] Move 4/4: would move 'Day 3 - Pisa' to 3
+Quota: the real run needs about 201 units (1 to read, 200 for the changes). The daily quota is 10,000 units per Google Cloud project.
 END
 ```
 
@@ -73,6 +76,7 @@ to add: 3
 [dry-run] Move 1/3: would move 'Italy - Day 2' to 1
 [dry-run] Move 2/3: would move 'Japan - Day 1' to 2
 [dry-run] Move 3/3: would move 'Japan - Day 2' to 3
+Quota: the real run needs about 303 units (3 to read, 300 for the changes). The daily quota is 10,000 units per Google Cloud project.
 END
 ```
 
@@ -92,6 +96,7 @@ to delete: 1
   - Trip planning (added by hand)
 [dry-run] Sorting PLallTrips after the sync:
 Already in order (4 items).
+Quota: the real run needs about 203 units (3 to read, 200 for the changes). The daily quota is 10,000 units per Google Cloud project.
 END
 ```
 
@@ -182,16 +187,27 @@ yt-playlist-manager <command> --help
 yt-playlist-manager --version
 ```
 
-### Finding a playlist ID
+### Playlist IDs and links
 
-A playlist ID is the `list=` part of the playlist's URL:
+Every command takes a playlist ID, or the playlist's whole YouTube link. A playlist ID is
+the `list=` part of the link:
 
 ```text
 https://www.youtube.com/playlist?list=PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
                                       └──────────── playlist ID ───────┘
 ```
 
-Or list your own playlists, optionally filtered by title:
+So these two commands do the same thing. Put a link in quotes, because it can contain
+`&`, which the shell would otherwise treat as a command separator:
+
+```bash
+yt-playlist-manager sort PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+yt-playlist-manager sort "https://www.youtube.com/playlist?list=PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+```
+
+A video link that was opened from a playlist (`watch?v=...&list=PL...`) works too.
+
+To find the IDs, list your own playlists, optionally filtered by title:
 
 ```bash
 yt-playlist-manager list
@@ -208,6 +224,9 @@ yt-playlist-manager sort PLaaaa... --dry-run      # only show the moves
 
 The playlist must be set to **manual** ordering in YouTube Studio
 (*Playlist settings → Ordering → Manual*). Otherwise YouTube rejects the moves.
+
+Entries of deleted and private videos are sorted by their title, "Deleted video" or
+"Private video", like any other video. Run [`clean`](#clean-remove-deleted-and-private-videos) first to remove them.
 
 ### `merge` and `sync`: combine several playlists into one
 
@@ -320,6 +339,26 @@ touched.
 This changes the **video** titles, not the playlist entries, so only videos you uploaded
 can be renamed. Videos from other channels are skipped and listed at the end.
 
+### `clean`: remove deleted and private videos
+
+Over time, playlists collect entries of videos that can't be watched anymore. YouTube shows
+them as "Deleted video" or "Private video". `clean` removes them:
+
+```console
+$ yt-playlist-manager clean PLjapanTrip --dry-run
+Loaded 4 videos of PLjapanTrip
+2 of 4 videos are unavailable (deleted or private).
+  - Deleted video (Xk3gone0001)
+  - Deleted video (Pr1vate0002)
+Quota: the real run needs about 102 units (2 to read, 100 for the changes). The daily quota is 10,000 units per Google Cloud project.
+END
+```
+
+A video counts as unavailable when YouTube doesn't return it for you: it was deleted, or
+it is private (or otherwise hidden) and belongs to someone else. **Your own private videos
+are kept**, because you can still watch them. Removing an entry only takes it out of the
+playlist; the video itself is not touched.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -350,9 +389,21 @@ resets at midnight Pacific Time. Approximate cost per operation:
 | Renaming one video | 51 |
 
 So about **200 changes fit into one day**. Sorting a playlist that is already almost in
-order is cheap, because only the videos that are out of place are moved. If the quota
-runs out mid-run, the tool stops with exit code 3. Run the same command the next day to
-finish.
+order is cheap, because only the videos that are out of place are moved.
+
+You don't have to work it out yourself:
+
+- A **dry run** ends with what the real run needs, for example
+  `Quota: the real run needs about 201 units (1 to read, 200 for the changes)`, and warns
+  when that is more than one day's quota.
+- A **real run** ends with what it used: `Quota used: about 201 units`.
+
+The numbers are estimates: they don't know how much of today's quota you have already used,
+for example in an earlier run. If the quota runs out mid-run, the tool stops with exit
+code 3. Run the same command the next day to finish.
+
+Temporary YouTube errors (server errors and short rate limits) are retried automatically,
+up to 5 times with a growing wait. A used-up daily quota is not retried.
 
 ## Troubleshooting
 

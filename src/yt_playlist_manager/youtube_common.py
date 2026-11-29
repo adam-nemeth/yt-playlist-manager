@@ -71,6 +71,50 @@ SCOPES = [YOUTUBE_READ_WRITE_SCOPE]
 # The authenticated YouTube client, set by authenticate().
 youtube = None
 
+# Temporary errors (HTTP 5xx, 429 and the per-minute rate limit) are retried this many times,
+# with a growing wait between the tries. quotaExceeded (the daily quota) is not retried.
+API_RETRIES = 5
+
+# Quota costs of the YouTube Data API, in units
+# (https://developers.google.com/youtube/v3/determine_quota_cost).
+READ_COST = 1          # one list request (up to 50 results)
+WRITE_COST = 50        # one insert, update or delete
+RENAME_COST = READ_COST + WRITE_COST   # renaming reads the video first, then updates it
+DAILY_QUOTA = 10000    # the default daily quota of a Google Cloud project
+
+# Quota units of the requests sent in this run, and of the changes a dry run only printed.
+quotaUsed = 0
+quotaPlanned = 0
+
+
+def execute(request, cost):
+    # Sends one API request: counts its quota cost and retries temporary errors.
+    global quotaUsed
+    quotaUsed += cost
+    return request.execute(num_retries=API_RETRIES)
+
+
+def planChanges(count, cost=WRITE_COST):
+    # Counts the quota of changes a dry run printed but did not send.
+    global quotaPlanned
+    quotaPlanned += count * cost
+
+
+# A playlist ID, or a link that contains one (".../playlist?list=PL...", "watch?v=...&list=PL...").
+PLAYLIST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+PLAYLIST_URL_PATTERN = re.compile(r"[?&]list=([A-Za-z0-9_-]+)")
+
+
+def parsePlaylistId(text):
+    # Returns the playlist ID of a playlist ID or YouTube link; raises ValueError for other text.
+    text = text.strip()
+    match = PLAYLIST_URL_PATTERN.search(text)
+    if match:
+        return match.group(1)
+    if PLAYLIST_ID_PATTERN.match(text):
+        return text
+    raise ValueError("'" + text + "' is not a playlist ID or a YouTube playlist link (with list=...)")
+
 
 def loadSavedCredentials():
     # Returns the saved sign-in, or None if there is none or the file cannot be used.
@@ -103,7 +147,7 @@ def signIn():
     return flow.run_local_server(port=0)
 
 
-def authenticate(flags=None):
+def authenticate():
     global youtube
 
     credentials = loadSavedCredentials()
@@ -130,12 +174,12 @@ def authenticate(flags=None):
 # ------------------------------------------------
 
 def getPlaylistItemsJsonForPage(playlistId, pageToken):
-    return youtube.playlistItems().list(
+    return execute(youtube.playlistItems().list(
         part="snippet",
         playlistId=playlistId,
         maxResults=50,
         pageToken=pageToken
-    ).execute()
+    ), READ_COST)
 
 
 def parsePlaylistItemResponse(response):
@@ -160,13 +204,11 @@ def parsePlaylistItemResponse(response):
 def loadItemsInPlayList(playlistId):
     items = []
     pageToken = None
-    page = 1
     while True:
         playlist_list_response = getPlaylistItemsJsonForPage(playlistId, pageToken)
         items = items + parsePlaylistItemResponse(playlist_list_response)
         if "nextPageToken" in playlist_list_response:
             pageToken = playlist_list_response["nextPageToken"]
-            page = page + 1
         else:
             break
     print("Loaded " + str(len(items)) + " videos of " + playlistId)
@@ -178,12 +220,12 @@ def loadMyPlaylists():
     playlists = []
     pageToken = None
     while True:
-        response = youtube.playlists().list(
+        response = execute(youtube.playlists().list(
             part="snippet,contentDetails",
             mine=True,
             maxResults=50,
             pageToken=pageToken
-        ).execute()
+        ), READ_COST)
         for item in response["items"]:
             playlists.append({"id": item["id"],
                               "title": item["snippet"]["title"],
@@ -193,10 +235,6 @@ def loadMyPlaylists():
         else:
             break
     return playlists
-
-
-def getTitleOfVideo(video):
-    return video["title"]
 
 
 def getSortKeyOfVideo(video):
@@ -211,11 +249,6 @@ def getSortKeyOfVideo(video):
     return (key, title)
 
 
-def clearPlaylist(playlistId):
-    items = loadItemsInPlayList(playlistId)
-    deleteItemsFromPlaylist(playlistId, items)
-
-
 def isQuotaError(error):
     # The daily quota is used up: every further request fails, so there is no point going on.
     return isinstance(error, HttpError) and "quotaExceeded" in str(error)
@@ -228,9 +261,9 @@ def deleteItemsFromPlaylist(playlistId, items):
     for item in items:
         print("Deleting " + str(i + 1) + "/" + str(len(items)) + " " + str(item["title"]) + " from " + playlistId)
         try:
-            response = youtube.playlistItems().delete(
+            response = execute(youtube.playlistItems().delete(
                 id=item["id"]
-            ).execute()
+            ), WRITE_COST)
         except Exception as e:
             if isQuotaError(e):
                 raise
@@ -251,7 +284,7 @@ def addItemsToPlaylist(playlistId, items):
         # A playlist item has no privacy setting of its own (it follows the video),
         # so only the snippet is sent.
         try:
-            response = youtube.playlistItems().insert(
+            response = execute(youtube.playlistItems().insert(
                 part="snippet",
                 body=dict(
                     snippet=dict(
@@ -259,7 +292,7 @@ def addItemsToPlaylist(playlistId, items):
                         resourceId=item["resourceId"]
                     )
                 )
-            ).execute()
+            ), WRITE_COST)
         except Exception as e:
             if isQuotaError(e):
                 raise
@@ -272,7 +305,7 @@ def addItemsToPlaylist(playlistId, items):
 
 def insertVideoToPlaylist(playlistId, videoId):
     # Adds one video to the end of the playlist and returns the new playlist item.
-    response = youtube.playlistItems().insert(
+    response = execute(youtube.playlistItems().insert(
         part="snippet",
         body=dict(
             snippet=dict(
@@ -280,7 +313,7 @@ def insertVideoToPlaylist(playlistId, videoId):
                 resourceId=dict(kind="youtube#video", videoId=videoId)
             )
         )
-    ).execute()
+    ), WRITE_COST)
     return parsePlaylistItemResponse({"items": [response]})[0]
 
 
@@ -289,18 +322,18 @@ def loadVideoTitles(videoIds):
     titles = {}
     videoIds = list(videoIds)
     for start in range(0, len(videoIds), 50):
-        response = youtube.videos().list(
+        response = execute(youtube.videos().list(
             part="snippet",
             id=",".join(videoIds[start:start + 50]),
             maxResults=50
-        ).execute()
+        ), READ_COST)
         for item in response.get("items", []):
             titles[item["id"]] = item["snippet"]["title"]
     return titles
 
 
 def setItemPositionInPlaylist(item, newPosition):
-    response = youtube.playlistItems().update(
+    response = execute(youtube.playlistItems().update(
         part="snippet",
         body=dict(
             id=item["id"],
@@ -310,16 +343,16 @@ def setItemPositionInPlaylist(item, newPosition):
                 position=newPosition
             )
         )
-    ).execute()
+    ), WRITE_COST)
 
 
 def modifyVideoTitle(videoId, newTitle):
     print("Renaming " + str(videoId) + " to '" + str(newTitle) + "'")
 
-    response = youtube.videos().list(
+    response = execute(youtube.videos().list(
         part="snippet",
         id=videoId
-    ).execute()
+    ), READ_COST)
 
     if not response.get("items"):
         raise ValueError("Video not found (deleted, private or not accessible): " + str(videoId))
@@ -337,20 +370,13 @@ def modifyVideoTitle(videoId, newTitle):
         if key in oldSnippet:
             snippet[key] = oldSnippet[key]
 
-    response = youtube.videos().update(
+    response = execute(youtube.videos().update(
         part="snippet",
         body=dict(
             id=videoId,
             snippet=snippet
         )
-    ).execute()
-
-
-def hasVideoId(items, videoId):
-    for item in items:
-        if item["resourceId"]["videoId"] == videoId:
-            return True
-    return False
+    ), WRITE_COST)
 
 
 def missingFromTarget(sourceItems, targetItems):
@@ -421,6 +447,8 @@ def reorderPlaylist(items, orderedItems, dryRun=False):
         return 0
 
     print(str(total - len(plan)) + " of " + str(total) + " items in order, " + str(len(plan)) + " to move.")
+    if dryRun:
+        planChanges(len(plan))
 
     for moveNumber, (item, newPosition) in enumerate(plan, start=1):
         if dryRun:
@@ -449,6 +477,7 @@ def replaceInTitle(playlistId, fromStr, toStr, dryRun=False):
             continue
         if dryRun:
             print("[dry-run] Would rename '" + str(item["title"]) + "' to '" + newTitle + "'")
+            planChanges(1, RENAME_COST)
             continue
         try:
             modifyVideoTitle(item["resourceId"]["videoId"], newTitle)
@@ -521,3 +550,27 @@ def syncToTargetPlaylist(sourcePlaylistIds, targetPlaylistId, deleteExtra=True):
     # The target playlist is sorted once by the caller (the sync and merge modes in cli.py),
     # so it is not sorted here as well.
     return failures
+
+
+def unavailableItems(items):
+    # The playlist entries whose video cannot be watched: deleted videos, and private (or
+    # otherwise hidden) videos of other channels. YouTube lists them as "Deleted video" or
+    # "Private video". Your own private videos are available to you, so they are not included.
+    videoIds = list(dict.fromkeys(item["resourceId"].get("videoId", "") for item in items))
+    available = loadVideoTitles([videoId for videoId in videoIds if videoId])
+    return [item for item in sorted(items, key=lambda x: x["position"])
+            if item["resourceId"].get("videoId", "") not in available]
+
+
+def cleanPlaylist(playlistId, dryRun=False):
+    # Deletes the entries of unavailable videos from the playlist.
+    # Returns the titles of the entries that could not be deleted.
+    items = loadItemsInPlayList(playlistId)
+    unavailable = unavailableItems(items)
+    print(str(len(unavailable)) + " of " + str(len(items)) + " videos are unavailable (deleted or private).")
+    for item in unavailable:
+        print("  - " + str(item["title"]) + " (" + item["resourceId"].get("videoId", "") + ")")
+    if dryRun:
+        planChanges(len(unavailable))
+        return []
+    return deleteItemsFromPlaylist(playlistId, unavailable)

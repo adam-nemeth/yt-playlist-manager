@@ -32,10 +32,16 @@
 #                   text appears is replaced, the rest of the title stays as it is
 #                     yt-playlist-manager replace <playlistId> <fromText> <toText> [--dry-run]
 #
+#   clean           Remove unavailable videos (deleted, or private videos of other channels)
+#                     yt-playlist-manager clean <playlistId> [<playlistId> ...] [--dry-run]
+#
 #   list            List the playlists of your channel (ID, video count, title)
 #                     yt-playlist-manager list [<titleFilter>]
 #
-# --dry-run (sort, sync, merge, csv-to-youtube, replace) only prints what would change.
+# Wherever a playlist ID is expected, a YouTube link with list=... works too.
+#
+# --dry-run (sort, sync, merge, csv-to-youtube, replace, clean) only prints what would change,
+# and how much of the daily API quota the real run needs.
 #
 # Exit codes: 0 = done, 1 = invalid CSV file or arguments (nothing changed), 2 = some videos could not be
 # changed (the rest is done), 3 = YouTube API error (e.g. daily quota used up; run again later).
@@ -78,6 +84,7 @@ def runSyncOrMerge(args):
     if args.dryRun:
         # Show the additions, deletions and the sort that would follow, without changing anything.
         targetItems, itemsToAdd, itemsToDelete = planSync(sourcePlaylistIds, targetPlaylistId, args.deleteExtra)
+        youtube_common.planChanges(len(itemsToAdd) + len(itemsToDelete))
         print("[dry-run] Sorting " + targetPlaylistId + " after the " + args.mode + ":")
         sortItems(syncedTargetItems(targetPlaylistId, targetItems, itemsToAdd, itemsToDelete),
                   reverse=args.reverse, dryRun=True)
@@ -118,6 +125,17 @@ def runReplace(args):
         sys.exit(2)
 
 
+def runClean(args):
+    failures = []
+    for playlistId in args.playlistIds:
+        failures = failures + youtube_common.cleanPlaylist(playlistId, dryRun=args.dryRun)
+    if failures:
+        print(str(len(failures)) + " video(s) could not be deleted:")
+        for title in failures:
+            print("  " + title)
+        sys.exit(2)
+
+
 def runList(args):
     for playlist in youtube_common.loadMyPlaylists():
         if args.filter and args.filter.lower() not in playlist["title"].lower():
@@ -125,7 +143,34 @@ def runList(args):
         print(playlist["id"] + "\t" + str(playlist["itemCount"]) + "\t" + playlist["title"])
 
 
+def printQuotaSummary(args):
+    # How much of the daily API quota this run used, or, for a dry run, what the real run needs.
+    if args.mode == "list":
+        return   # one cheap request; its output stays plain ID / count / title lines
+    used = youtube_common.quotaUsed
+    daily = "{:,}".format(youtube_common.DAILY_QUOTA)
+    if getattr(args, "dryRun", False):
+        planned = youtube_common.quotaPlanned
+        total = used + planned
+        print("Quota: the real run needs about " + "{:,}".format(total) + " units (" + "{:,}".format(used)
+              + " to read, " + "{:,}".format(planned) + " for the changes). The daily quota is " + daily
+              + " units per Google Cloud project.")
+        if total > youtube_common.DAILY_QUOTA:
+            print("WARNING: that is more than one day's quota. The run will stop when the quota is used up;"
+                  " run the same command again the next day to continue.")
+    else:
+        print("Quota used: about " + "{:,}".format(used) + " units (the daily quota is " + daily + ").")
+
+
 # ------------------------------------------------
+
+def playlistArgument(text):
+    # argparse type of the playlist arguments: a playlist ID or a YouTube link that contains one.
+    try:
+        return youtube_common.parsePlaylistId(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
 
 def delimiterArgument(text):
     # argparse type of --delimiter: turns "semicolon", ";", "auto" ... into the separator character.
@@ -145,8 +190,8 @@ def createParser():
     subparsers = parser.add_subparsers(dest="mode", required=True, metavar="mode")
 
     sortParser = subparsers.add_parser("sort", help="Sort playlist(s) by video title")
-    sortParser.add_argument("playlistIds", nargs="+", metavar="playlistId",
-                            help="ID of the playlist(s) to sort")
+    sortParser.add_argument("playlistIds", nargs="+", metavar="playlist", type=playlistArgument,
+                            help="ID or link of the playlist(s) to sort")
     sortParser.add_argument("--reverse", action="store_true",
                             help="Sort in reverse (descending) order")
     sortParser.add_argument("--dry-run", action="store_true", dest="dryRun",
@@ -160,11 +205,11 @@ def createParser():
                  "from it (nothing is deleted), then sort it")
     for mode, modeHelp, deleteExtra in (("sync", syncHelp, True), ("merge", mergeHelp, False)):
         modeParser = subparsers.add_parser(mode, help=modeHelp, description=modeHelp + ".")
-        modeParser.add_argument("--target", required=True,
-                                help="ID of the target playlist")
-        modeParser.add_argument("--sources", nargs="+", required=True, metavar="playlistId",
-                                help="IDs of the source playlists")
-        modeParser.add_argument("--sort-first", nargs="*", default=[], metavar="playlistId", dest="sortFirst",
+        modeParser.add_argument("--target", required=True, metavar="playlist", type=playlistArgument,
+                                help="ID or link of the target playlist")
+        modeParser.add_argument("--sources", nargs="+", required=True, metavar="playlist", type=playlistArgument,
+                                help="IDs or links of the source playlists")
+        modeParser.add_argument("--sort-first", nargs="*", default=[], metavar="playlist", dest="sortFirst",
                                 help="Playlists (e.g. new ones) to sort in ascending order before the " + mode)
         modeParser.add_argument("--reverse", action="store_true",
                                 help="Final sort of the target playlist in reverse (descending) order")
@@ -174,7 +219,7 @@ def createParser():
         modeParser.set_defaults(func=runSyncOrMerge, deleteExtra=deleteExtra)
 
     youtubeToCsvParser = subparsers.add_parser("youtube-to-csv", help="Save the playlist's videos to a CSV file, in playlist order")
-    youtubeToCsvParser.add_argument("playlistId", help="ID of the playlist")
+    youtubeToCsvParser.add_argument("playlistId", metavar="playlist", type=playlistArgument, help="ID or link of the playlist")
     youtubeToCsvParser.add_argument("csvFile", help="CSV file to write")
     youtubeToCsvParser.add_argument("--delimiter", type=delimiterArgument, default=AUTO_DELIMITER,
                                     help="Separator between the cells: auto (default: the one Excel uses on this "
@@ -183,7 +228,7 @@ def createParser():
     youtubeToCsvParser.set_defaults(func=runYoutubeToCsv)
 
     csvToYoutubeParser = subparsers.add_parser("csv-to-youtube", help="Rename, add and reorder videos exactly as a CSV file says")
-    csvToYoutubeParser.add_argument("playlistId", help="ID of the playlist")
+    csvToYoutubeParser.add_argument("playlistId", metavar="playlist", type=playlistArgument, help="ID or link of the playlist")
     csvToYoutubeParser.add_argument("csvFile", help="CSV file to read")
     csvToYoutubeParser.add_argument("--delimiter", type=delimiterArgument, default=None,
                                     help="Separator between the cells: comma, semicolon, tab, pipe or a single "
@@ -194,12 +239,20 @@ def createParser():
 
     replaceParser = subparsers.add_parser("replace", help="Find and replace a text in the video titles of a playlist "
                                                           "(only the matching text changes, the rest of the title stays)")
-    replaceParser.add_argument("playlistId", help="ID of the playlist")
+    replaceParser.add_argument("playlistId", metavar="playlist", type=playlistArgument, help="ID or link of the playlist")
     replaceParser.add_argument("fromText", help="Text to replace")
     replaceParser.add_argument("toText", help="Replacement text (can be \"\" to remove)")
     replaceParser.add_argument("--dry-run", action="store_true", dest="dryRun",
                                help="Only print what would change, do not modify anything")
     replaceParser.set_defaults(func=runReplace)
+
+    cleanParser = subparsers.add_parser("clean", help="Remove unavailable videos (deleted, or private videos of other "
+                                                      "channels) from playlist(s)")
+    cleanParser.add_argument("playlistIds", nargs="+", metavar="playlist", type=playlistArgument,
+                             help="ID or link of the playlist(s) to clean")
+    cleanParser.add_argument("--dry-run", action="store_true", dest="dryRun",
+                             help="Only list the unavailable videos, do not remove them")
+    cleanParser.set_defaults(func=runClean)
 
     listParser = subparsers.add_parser("list", help="List the playlists of your channel (ID, video count, title)")
     listParser.add_argument("filter", nargs="?", default="",
@@ -235,7 +288,9 @@ def main():
             print("ERROR: " + str(e))
             sys.exit(1)
 
-    youtube_common.authenticate(args)
+    youtube_common.quotaUsed = 0
+    youtube_common.quotaPlanned = 0
+    youtube_common.authenticate()
     try:
         args.func(args)
     except HttpError as e:
@@ -255,6 +310,9 @@ def main():
         print("Delete " + youtube_common.TOKEN_FILE + " and run the same command again to sign in.")
         print("The playlist may be partly updated; the next run continues the work.")
         sys.exit(3)
+    finally:
+        # Also when the run stops early (exit code 2 or 3), so it is clear how much quota went.
+        printQuotaSummary(args)
 
     print("END")
 

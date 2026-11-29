@@ -126,6 +126,66 @@ class PlaylistManagerTest(FakeYouTubeTestCase):
         writes = [call for call in self.api.calls[callsAfterFirstMerge:] if call[0] in ("insert", "delete", "update")]
         self.assertEqual(writes, [])
 
+    def test_playlist_links_work_like_ids(self):
+        self.api.addPlaylist("PLlinked", self.addVideos(["b", "a"]))
+        link = "https://www.youtube.com/playlist?list=PLlinked&si=xyz"
+        self.assertEqual(self.runCommand("sort", link), 0)
+        self.assertEqual(self.titlesIn("PLlinked"), ["a", "b"])
+
+    def test_text_that_is_no_playlist_is_rejected_before_signing_in(self):
+        with mock.patch("sys.stderr"):
+            self.assertEqual(self.runCommand("sort", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"), 2)
+        self.authenticate.assert_not_called()
+
+    def test_clean(self):
+        a = self.addVideos(["a"])[0]
+        self.api.addPlaylist("PL", [a, "gone0000001"])
+        self.assertEqual(self.runCommand("clean", "PL", "--dry-run"), 0)
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.runCommand("clean", "PL"), 0)
+        self.assertEqual(self.api.videoIdsIn("PL"), [a])
+
+    def test_dry_run_shows_the_quota_the_real_run_needs(self):
+        self.api.addPlaylist("PL", self.addVideos(["c", "b", "a"]))
+        self.assertEqual(self.runCommand("sort", "PL", "--dry-run"), 0)
+        output = self.output.getvalue()
+        # One read of the playlist, two moves of 50 units.
+        self.assertIn("the real run needs about 101 units (1 to read, 100 for the changes)", output)
+        self.assertNotIn("WARNING", output)
+
+    def test_sync_and_merge_dry_runs_count_the_videos_to_add_and_delete(self):
+        a, b, extra = self.addVideos(["a", "b", "extra"])
+        self.api.addPlaylist("S", [a, b])
+        self.api.addPlaylist("T", [a, extra])
+        # sync: add b, delete extra (2 changes), then nothing to move: a, b.
+        self.assertEqual(self.runCommand("sync", "--target", "T", "--sources", "S", "--dry-run"), 0)
+        self.assertIn("(2 to read, 100 for the changes)", self.output.getvalue())
+        # merge: add b (1 change), then move b before extra (1 move).
+        self.output.truncate(0)
+        self.assertEqual(self.runCommand("merge", "--target", "T", "--sources", "S", "--dry-run"), 0)
+        self.assertIn("(2 to read, 100 for the changes)", self.output.getvalue())
+
+    def test_dry_run_warns_when_one_day_is_not_enough(self):
+        self.api.addPlaylist("PL", self.addVideos(["Video %03d" % n for n in reversed(range(210))]))
+        self.assertEqual(self.runCommand("sort", "PL", "--dry-run"), 0)
+        self.assertIn("WARNING: that is more than one day's quota", self.output.getvalue())
+
+    def test_real_run_shows_the_quota_it_used_also_when_it_stops_early(self):
+        self.api.addPlaylist("PL", self.addVideos(["b", "a"]))
+        self.assertEqual(self.runCommand("sort", "PL"), 0)
+        self.assertIn("Quota used: about 51 units", self.output.getvalue())
+        a, b = self.addVideos(["a", "b"], prefix="new")
+        self.api.addPlaylist("S", [a, b])
+        self.api.addPlaylist("T", [])
+        self.api.writesLeft = 1
+        self.assertEqual(self.runCommand("sync", "--target", "T", "--sources", "S"), 3)
+        self.assertIn("Quota used: about", self.output.getvalue().split("quota is used up")[-1])
+
+    def test_list_prints_no_quota_line(self):
+        with mock.patch.object(youtube_common, "loadMyPlaylists", return_value=[{"id": "PL", "itemCount": 2, "title": "t"}]):
+            self.assertEqual(self.runCommand("list"), 0)
+        self.assertNotIn("Quota", self.output.getvalue())
+
     def test_help_explains_sync_and_merge(self):
         helpText = " ".join(PlaylistManager.createParser().format_help().split())
         self.assertIn("like merge, but the target ends up with exactly the videos", helpText)

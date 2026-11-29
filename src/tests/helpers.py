@@ -30,7 +30,9 @@ class FakeYouTubeTestCase(unittest.TestCase):
         self.api = FakeYouTube()
         self.previousClient = youtube_common.youtube
         youtube_common.youtube = self.api
-        self.excelDelimiter = mock.patch.object(playlist_csv, "excelDelimiter", return_value=TEST_EXCEL_DELIMITER)
+        youtube_common.quotaUsed = 0
+        youtube_common.quotaPlanned = 0
+        self.excelDelimiter =mock.patch.object(playlist_csv, "excelDelimiter", return_value=TEST_EXCEL_DELIMITER)
         self.excelDelimiter.start()
         self.output = io.StringIO()
         self.redirect = contextlib.redirect_stdout(self.output)

@@ -45,6 +45,75 @@ class SortKeyTest(unittest.TestCase):
         self.assertEqual(sortedTitles(titles), sortedTitles(list(reversed(titles))))
 
 
+class ParsePlaylistIdTest(unittest.TestCase):
+
+    def test_accepts_ids_and_links(self):
+        playlistId = "PLabcdefghijklmnopqrstuvwxyz012345"
+        for text in [playlistId,
+                     " " + playlistId + " ",
+                     "https://www.youtube.com/playlist?list=" + playlistId,
+                     "https://youtube.com/playlist?list=" + playlistId + "&si=abc123",
+                     "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=" + playlistId + "&index=3",
+                     "https://music.youtube.com/playlist?list=" + playlistId]:
+            self.assertEqual(youtube_common.parsePlaylistId(text), playlistId, text)
+
+    def test_rejects_other_text(self):
+        for text in ["", "not a playlist", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "PL/abc"]:
+            with self.assertRaises(ValueError, msg=text):
+                youtube_common.parsePlaylistId(text)
+
+
+class ApiRequestTest(FakeYouTubeTestCase):
+
+    def test_requests_retry_temporary_errors_and_count_quota(self):
+        class Request(object):
+            def execute(self, num_retries=0):
+                self.numRetries = num_retries
+                return "response"
+        request = Request()
+        self.assertEqual(youtube_common.execute(request, youtube_common.WRITE_COST), "response")
+        self.assertEqual(request.numRetries, youtube_common.API_RETRIES)
+        self.assertEqual(youtube_common.quotaUsed, 50)
+
+    def test_reading_a_long_playlist_costs_one_unit_per_50_videos(self):
+        self.api.addPlaylist("PL", self.addVideos(["Video %d" % n for n in range(120)]))
+        loadItemsInPlayList("PL")
+        self.assertEqual(youtube_common.quotaUsed, 3)
+
+    def test_dry_run_counts_the_quota_of_the_changes(self):
+        self.api.addPlaylist("PL", self.addVideos(["c", "b", "a"]))
+        sortPlaylist("PL", reverse=False, dryRun=True)
+        self.assertEqual(youtube_common.quotaPlanned, 2 * 50)
+        self.assertEqual(self.api.calls, [])
+
+
+class CleanTest(FakeYouTubeTestCase):
+
+    def test_removes_only_unavailable_videos(self):
+        a, b = self.addVideos(["a", "b"])
+        # "gone" and "hidden" are not returned by videos.list: deleted, or private videos of others.
+        self.api.addPlaylist("PL", [a, "gone0000001", b, "hidden00001", "gone0000001"])
+        failures = youtube_common.cleanPlaylist("PL")
+        self.assertEqual(failures, [])
+        self.assertEqual(self.api.videoIdsIn("PL"), [a, b])
+        self.assertEqual(self.api.countCalls("delete"), 3)
+        self.assertIn("3 of 5 videos are unavailable", self.output.getvalue())
+
+    def test_dry_run_lists_them_and_changes_nothing(self):
+        a = self.addVideos(["a"])[0]
+        self.api.addPlaylist("PL", [a, "gone0000001"])
+        youtube_common.cleanPlaylist("PL", dryRun=True)
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("  - Deleted video (gone0000001)", self.output.getvalue())
+        self.assertEqual(youtube_common.quotaPlanned, 50)
+
+    def test_playlist_without_unavailable_videos_is_left_alone(self):
+        self.api.addPlaylist("PL", self.addVideos(["a", "b"]))
+        youtube_common.cleanPlaylist("PL")
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("0 of 2 videos are unavailable", self.output.getvalue())
+
+
 class ReorderTest(FakeYouTubeTestCase):
 
     def makePlaylist(self, count):
@@ -202,9 +271,14 @@ class RenameTest(FakeYouTubeTestCase):
         self.assertEqual(self.api.calls, [])
 
 
+def utcNow():
+    # google-auth keeps the expiry as a naive UTC time (datetime.utcnow() is deprecated).
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
 def makeCredentials(expired=False):
     # Real google-auth credentials (nothing is sent to Google in these tests).
-    expiry = datetime.datetime.utcnow() + datetime.timedelta(hours=-1 if expired else 1)
+    expiry = utcNow() + datetime.timedelta(hours=-1 if expired else 1)
     return Credentials(token="access-token", refresh_token="refresh-token",
                        token_uri="https://oauth2.googleapis.com/token",
                        client_id="client-id", client_secret="client-secret",
@@ -237,7 +311,7 @@ class AuthenticateTest(unittest.TestCase):
             if refreshError:
                 raise refreshError
             credentials.token = "renewed-token"
-            credentials.expiry = datetime.datetime.utcnow() + datetime.timedelta(hours=1)
+            credentials.expiry = utcNow() + datetime.timedelta(hours=1)
         with mock.patch.object(youtube_common, "signIn", return_value=makeCredentials()) as signIn, \
                 mock.patch.object(Credentials, "refresh", autospec=True, side_effect=refresh) as refreshMock, \
                 contextlib.redirect_stdout(self.output):

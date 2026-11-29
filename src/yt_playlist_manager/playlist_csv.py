@@ -36,6 +36,7 @@ import re
 import shutil
 import sys
 
+from . import youtube_common
 from .youtube_common import (loadItemsInPlayList, modifyVideoTitle, reorderPlaylist,
                              insertVideoToPlaylist, loadVideoTitles, isQuotaError)
 
@@ -373,6 +374,7 @@ def renameVideo(item, newTitle, dryRun, failures):
     videoId = item["resourceId"].get("videoId", "")
     if dryRun:
         print("[dry-run] Would rename '" + str(item["title"]) + "' to '" + newTitle + "'")
+        youtube_common.planChanges(1, youtube_common.RENAME_COST)
         return
     try:
         modifyVideoTitle(videoId, newTitle)
@@ -410,6 +412,7 @@ def loadCsvToPlaylist(playlistId, csvFile, dryRun=False, delimiter=None):
         videoTitle = videoTitles[videoId]
         if dryRun:
             print("[dry-run] Would add '" + videoTitle + "' (" + videoId + ")")
+            youtube_common.planChanges(1)
             item = {"id": "new:" + videoId, "title": videoTitle, "position": nextPosition,
                     "resourceId": {"kind": "youtube#video", "videoId": videoId}, "playlistId": playlistId}
         else:

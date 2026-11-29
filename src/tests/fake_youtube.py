@@ -23,7 +23,9 @@ class FakeRequest(object):
     def __init__(self, action):
         self.action = action
 
-    def execute(self):
+    def execute(self, num_retries=0):
+        # The real client retries temporary errors num_retries times; the fake never has them.
+        self.numRetries = num_retries
         return self.action()
 
 

@@ -23,5 +23,12 @@ release ever made and never resets (see [Versioning](README.md#versioning)).
   `,` if it can't be detected; it used to always write `;`. `--delimiter` (on both CSV
   commands) chooses another separator: `comma`, `semicolon`, `tab`, `pipe` or any single
   character. `csv-to-youtube` also detects `|` now, besides `,`, `;` and tab.
+- New `clean` command: removes "Deleted video" and "Private video" entries (videos that are
+  deleted, or private videos of other channels) from playlists. Your own private videos stay.
+- Every command takes a YouTube playlist link as well as a playlist ID.
+- Dry runs end with how much of the daily API quota the real run needs, and warn when it is
+  more than one day's quota. Real runs end with the quota they used.
+- Temporary YouTube errors (server errors, short rate limits) are retried automatically,
+  up to 5 times, instead of stopping the run.
 - Requires Python 3.11 or newer and is tested up to Python 3.15. The Google API packages
   are updated to their latest versions.
