@@ -500,8 +500,14 @@ generated from the changes since the last release and the built wheel attached. 
 [CHANGELOG.md](https://github.com/adam-nemeth/yt-playlist-manager/blob/main/CHANGELOG.md) for
 the history.
 
+## Support
+
+There is no support for this project. It is provided as-is, without any warranty or promise
+of help, fixes or updates. You're welcome to open issues and pull requests, but they may not
+get an answer. Use `--dry-run` before changing a playlist, and use the tool at your own risk.
+
 ## License
 
-[MIT](https://github.com/adam-nemeth/yt-playlist-manager/blob/main/LICENSE) © 2026 Adam Nemeth
+[MIT](https://github.com/adam-nemeth/yt-playlist-manager/blob/main/LICENSE)
 
 This project is not affiliated with, endorsed by or sponsored by YouTube or Google.
