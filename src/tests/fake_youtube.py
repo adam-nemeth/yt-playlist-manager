@@ -41,6 +41,7 @@ class FakeYouTube(object):
         self.nextItemNumber = 1
         self.failInsertFor = set()   # videoIds whose insert should fail
         self.failRenameFor = set()   # videoIds whose rename should fail
+        self.failDeleteFor = set()   # playlistItemIds whose delete should fail
         self.writesLeft = None       # a number: write calls allowed before quotaExceeded
 
     def _useQuota(self):
@@ -140,7 +141,9 @@ class _PlaylistItems(object):
     def delete(self, id):
         def action():
             self.api._useQuota()
-            for playlistId, items in self.api.playlists.items():
+            if id in self.api.failDeleteFor:
+                raise FakeApiError("forbidden: " + id)
+            for items in self.api.playlists.values():
                 for entry in items:
                     if entry[0] == id:
                         items.remove(entry)

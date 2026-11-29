@@ -123,7 +123,7 @@ class ReorderTest(FakeYouTubeTestCase):
 
     def test_random_orders_end_up_correct(self):
         random.seed(1)
-        for trial in range(100):
+        for _ in range(100):
             self.api = FakeYouTube()
             youtube_common.youtube = self.api
             items = self.makePlaylist(random.randint(1, 25))

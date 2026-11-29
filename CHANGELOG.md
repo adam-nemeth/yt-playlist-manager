@@ -3,7 +3,7 @@
 Versions are `vYYYY.MM.DD.N`: the release date, then a build number that counts every
 release ever made and never resets (see [Versioning](README.md#versioning)).
 
-## Unreleased
+## v2026.11.29.1 (2026-11-29)
 
 - First release: the `sort`, `merge`, `sync`, `youtube-to-csv`, `csv-to-youtube`, `replace`
   and `list` commands, `--dry-run`, launcher templates in `examples/`, and tests against a
@@ -30,5 +30,9 @@ release ever made and never resets (see [Versioning](README.md#versioning)).
   more than one day's quota. Real runs end with the quota they used.
 - Temporary YouTube errors (server errors, short rate limits) are retried automatically,
   up to 5 times, instead of stopping the run.
+- `csv-to-youtube --allow-remove` removes the videos whose rows were deleted from the CSV.
+  Without it, a missing row is still an error and nothing changes.
+- `RunTests.cmd` runs the release-script tests too. GitHub checks the code with ruff, and
+  Dependabot proposes updates of the pinned packages and Actions once a month.
 - Requires Python 3.11 or newer and is tested up to Python 3.15. The Google API packages
   are updated to their latest versions.

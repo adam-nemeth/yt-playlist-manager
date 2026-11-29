@@ -253,6 +253,19 @@ class PlaylistManagerTest(FakeYouTubeTestCase):
         with open(csvFile, encoding="utf-8-sig") as f:
             self.assertEqual(f.readline().strip(), "title,videoId,playlistItemId")
 
+    def test_allow_remove_option(self):
+        self.api.addPlaylist("PL", self.addVideos(["a", "b", "c"]))
+        csvFile = os.path.join(self.folder, "pl.csv")
+        self.runCommand("youtube-to-csv", "PL", csvFile)
+        with open(csvFile, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+        with open(csvFile, "w", encoding="utf-8-sig") as f:
+            f.write("\n".join([lines[0], lines[3], lines[1]]) + "\n")   # c, a; b deleted
+        self.assertEqual(self.runCommand("csv-to-youtube", "PL", csvFile), 1)
+        self.assertEqual(self.titlesIn("PL"), ["a", "b", "c"])
+        self.assertEqual(self.runCommand("csv-to-youtube", "PL", csvFile, "--allow-remove"), 0)
+        self.assertEqual(self.titlesIn("PL"), ["c", "a"])
+
     def test_bad_delimiter_is_rejected_before_signing_in(self):
         with mock.patch("sys.stderr"):
             self.assertEqual(self.runCommand("youtube-to-csv", "PL", "x.csv", "--delimiter", "xy"), 2)

@@ -276,8 +276,9 @@ Options (the same for both):
    - **Add a video:** insert a row where the video should go. Put the video ID or any YouTube link
      (`https://www.youtube.com/watch?v=…`, `https://youtu.be/…`, `/shorts/…`) in `videoId` and leave `playlistItemId` empty.
      The title can stay empty.
-   - Do **not** edit `videoId` or `playlistItemId` of existing rows, and do not delete rows.
-     Removing videos is not supported in CSV mode. Remove them on YouTube, then export again.
+   - **Remove a video:** delete its row, and add `--allow-remove` in step 3. Without it, a
+     missing row is an error and nothing changes, so a row deleted by mistake does no harm.
+   - Do **not** edit `videoId` or `playlistItemId` of existing rows.
 
 3. Check it with a dry run, then apply it:
 
@@ -285,6 +286,10 @@ Options (the same for both):
    yt-playlist-manager csv-to-youtube PLxxxx... my-playlist.csv --dry-run
    yt-playlist-manager csv-to-youtube PLxxxx... my-playlist.csv
    ```
+
+   If you deleted rows to remove videos, add `--allow-remove` to both commands. The dry run
+   then also lists the videos it would remove. Removing an entry only takes the video out
+   of the playlist; the video itself is not touched.
 
 The file format (UTF-8 with BOM, so Excel shows accented letters correctly):
 
@@ -435,9 +440,23 @@ no quota and change nothing on YouTube.
 pip install -r src/requirements.txt
 cd src/tests
 python -m unittest discover -s . -p "test_*.py"
+cd ../../tools
+python -m unittest test_release
 ```
 
-On Windows you can also double-click `src/RunTests.cmd`.
+On Windows you can also double-click `src/RunTests.cmd`, which runs both.
+
+The code is checked with [ruff](https://docs.astral.sh/ruff/) for real mistakes such as
+unused or undefined names (the rules are in `pyproject.toml`):
+
+```bash
+pip install -r src/requirements-lint.txt
+ruff check .
+```
+
+GitHub runs the tests and the ruff check on every push. Once a month, Dependabot opens a
+pull request when a new version of a pinned package or GitHub Action is out, so the tests
+check each update before it is merged.
 
 Project layout:
 
@@ -450,6 +469,7 @@ src/
     version.py         the version (set by tools/release.py)
   PlaylistManager.py   runs the command line from a clone without installing
   requirements.txt     pinned dependencies for development and tests
+  requirements-lint.txt  the pinned ruff version for the code check
   tests/               unit and end-to-end tests with a fake YouTube API
 examples/              launcher script templates
 tools/release.py       makes a vYYYY.MM.DD.N release commit and tag

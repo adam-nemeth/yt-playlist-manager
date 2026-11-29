@@ -25,8 +25,9 @@
 #   csv-to-youtube  Rename videos, add new videos and move them to new positions exactly as an
 #                   edited CSV file says (the order of the rows sets the order of the videos).
 #                   To add a video, insert a row with a videoId or YouTube link where the video
-#                   should be, and leave playlistItemId empty.
-#                     yt-playlist-manager csv-to-youtube <playlistId> <csvFile> [--dry-run]
+#                   should be, and leave playlistItemId empty. To remove a video, delete its
+#                   row and add --allow-remove.
+#                     yt-playlist-manager csv-to-youtube <playlistId> <csvFile> [--allow-remove] [--dry-run]
 #
 #   replace         Find and replace a text in the titles of a playlist's videos: every place the
 #                   text appears is replaced, the rest of the title stays as it is
@@ -106,7 +107,8 @@ def runYoutubeToCsv(args):
 
 def runCsvToYoutube(args):
     try:
-        ok = loadCsvToPlaylist(args.playlistId, args.csvFile, dryRun=args.dryRun, delimiter=args.delimiter)
+        ok = loadCsvToPlaylist(args.playlistId, args.csvFile, dryRun=args.dryRun, delimiter=args.delimiter,
+                               allowRemove=args.allowRemove)
     except CsvValidationError as e:
         print("ERROR: the CSV file is invalid, nothing was changed:")
         for error in e.errors:
@@ -169,7 +171,7 @@ def playlistArgument(text):
     try:
         return youtube_common.parsePlaylistId(text)
     except ValueError as e:
-        raise argparse.ArgumentTypeError(str(e))
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def delimiterArgument(text):
@@ -177,7 +179,7 @@ def delimiterArgument(text):
     try:
         return parseDelimiter(text)
     except ValueError as e:
-        raise argparse.ArgumentTypeError(str(e))
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def createParser():
@@ -233,6 +235,9 @@ def createParser():
     csvToYoutubeParser.add_argument("--delimiter", type=delimiterArgument, default=None,
                                     help="Separator between the cells: comma, semicolon, tab, pipe or a single "
                                          "character (default: detected from the file)")
+    csvToYoutubeParser.add_argument("--allow-remove", action="store_true", dest="allowRemove",
+                                    help="Remove the videos whose rows were deleted from the CSV from the playlist "
+                                         "(without it, a missing row is an error and nothing changes)")
     csvToYoutubeParser.add_argument("--dry-run", action="store_true", dest="dryRun",
                                     help="Only print what would change, do not modify anything")
     csvToYoutubeParser.set_defaults(func=runCsvToYoutube)

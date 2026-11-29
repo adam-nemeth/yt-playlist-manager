@@ -27,7 +27,14 @@ Please [open an issue](../../issues) with:
    python -m unittest discover -s . -p "test_*.py"
    ```
 
-5. Open a pull request that describes what changed and why.
+5. Check the code with ruff (GitHub runs the same check on every push):
+
+   ```bash
+   pip install -r src/requirements-lint.txt
+   ruff check .
+   ```
+
+6. Open a pull request that describes what changed and why.
 
 ## Code style
 

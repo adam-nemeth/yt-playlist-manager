@@ -254,14 +254,14 @@ def isQuotaError(error):
     return isinstance(error, HttpError) and "quotaExceeded" in str(error)
 
 
-def deleteItemsFromPlaylist(playlistId, items):
-    # Returns the titles of the items that could not be deleted.
+def deleteItemsFromPlaylist(playlistId, items, failedItems=None):
+    # Returns the titles of the items that could not be deleted; the items themselves are
+    # added to failedItems, if it is given.
     failures = []
-    i = 0
-    for item in items:
-        print("Deleting " + str(i + 1) + "/" + str(len(items)) + " " + str(item["title"]) + " from " + playlistId)
+    for number, item in enumerate(items, start=1):
+        print("Deleting " + str(number) + "/" + str(len(items)) + " " + str(item["title"]) + " from " + playlistId)
         try:
-            response = execute(youtube.playlistItems().delete(
+            execute(youtube.playlistItems().delete(
                 id=item["id"]
             ), WRITE_COST)
         except Exception as e:
@@ -269,8 +269,8 @@ def deleteItemsFromPlaylist(playlistId, items):
                 raise
             print("ERROR deleting '" + str(item["title"]) + "': " + str(e))
             failures.append(str(item["title"]))
-        # print response
-        i = i + 1
+            if failedItems is not None:
+                failedItems.append(item)
     return failures
 
 
@@ -284,7 +284,7 @@ def addItemsToPlaylist(playlistId, items):
         # A playlist item has no privacy setting of its own (it follows the video),
         # so only the snippet is sent.
         try:
-            response = execute(youtube.playlistItems().insert(
+            execute(youtube.playlistItems().insert(
                 part="snippet",
                 body=dict(
                     snippet=dict(
@@ -298,7 +298,6 @@ def addItemsToPlaylist(playlistId, items):
                 raise
             print("ERROR adding '" + str(item["title"]) + "': " + str(e))
             failures.append(str(item["title"]))
-        # print response
         i = i + 1
     return failures
 
@@ -333,7 +332,7 @@ def loadVideoTitles(videoIds):
 
 
 def setItemPositionInPlaylist(item, newPosition):
-    response = execute(youtube.playlistItems().update(
+    execute(youtube.playlistItems().update(
         part="snippet",
         body=dict(
             id=item["id"],
@@ -370,7 +369,7 @@ def modifyVideoTitle(videoId, newTitle):
         if key in oldSnippet:
             snippet[key] = oldSnippet[key]
 
-    response = execute(youtube.videos().update(
+    execute(youtube.videos().update(
         part="snippet",
         body=dict(
             id=videoId,

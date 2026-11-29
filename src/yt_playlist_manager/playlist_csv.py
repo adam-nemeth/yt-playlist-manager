@@ -24,10 +24,13 @@
 # and the standard ',' if that cannot be detected. --delimiter chooses another one.
 # csv-to-youtube detects ',', ';', tab and '|' by itself, or takes --delimiter as well.
 #
+# Removing a video: delete its row and run csv-to-youtube with --allow-remove. Without it, a
+# video of the playlist that has no row is an error (so a row deleted by mistake changes nothing).
+#
 # The csv-to-youtube mode validates the whole CSV before changing anything. It stops with an
 # error if a row does not belong to the playlist or appears twice, a video of the
-# playlist is missing from the CSV, or a new video does not exist or is already in
-# the playlist.
+# playlist is missing from the CSV (unless --allow-remove), or a new video does not exist or
+# is already in the playlist.
 
 import csv
 import io
@@ -37,7 +40,7 @@ import shutil
 import sys
 
 from . import youtube_common
-from .youtube_common import (loadItemsInPlayList, modifyVideoTitle, reorderPlaylist,
+from .youtube_common import (loadItemsInPlayList, modifyVideoTitle, reorderPlaylist, deleteItemsFromPlaylist,
                              insertVideoToPlaylist, loadVideoTitles, isQuotaError)
 
 COLUMNS = ["title", "videoId", "playlistItemId"]
@@ -212,7 +215,7 @@ def readCsvRows(csvFile, delimiter=None):
     except UnicodeDecodeError:
         # Typically Excel's plain "CSV (Comma delimited)" format, which is not UTF-8.
         raise CsvValidationError(["The CSV file is not UTF-8: " + csvFile
-                                  + " (in Excel use Save As > 'CSV UTF-8 (Comma delimited)')"])
+                                  + " (in Excel use Save As > 'CSV UTF-8 (Comma delimited)')"]) from None
 
     if not content.strip():
         raise CsvValidationError(["The CSV file is empty: " + csvFile])
@@ -257,11 +260,12 @@ def readCsvRows(csvFile, delimiter=None):
     return rows
 
 
-def validateRows(rows, playlistItems):
-    # Checks every row and returns the entries in the order of the rows, together with
-    # the list of renames of existing videos. Collects all problems before failing.
+def validateRows(rows, playlistItems, allowRemove=False):
+    # Checks every row and returns the entries in the order of the rows, the list of renames
+    # of existing videos, and the playlist items to remove. Collects all problems before failing.
     # Each entry is a dict: item (the existing playlist item, or None for a new video),
-    # videoId, title, line.
+    # videoId, title, line. A video of the playlist without a row is an error, unless
+    # allowRemove is set: then it is removed from the playlist.
     errors = []
     itemsById = dict((item["id"], item) for item in playlistItems)
     playlistVideoIds = set(item["resourceId"].get("videoId", "") for item in playlistItems)
@@ -346,17 +350,21 @@ def validateRows(rows, playlistItems):
                 continue
             entries.append({"item": None, "videoId": videoId, "title": title, "line": line})
 
-    missingItems = [item for item in playlistItems if item["id"] not in seenItemIds]
-    for item in sorted(missingItems, key=lambda x: x["position"]):
-        errors.append("Video '" + str(item["title"]) + "' (playlistItemId " + item["id"]
-                      + ") is in the playlist but missing from the CSV - save the playlist to CSV again")
+    missingItems = sorted([item for item in playlistItems if item["id"] not in seenItemIds],
+                          key=lambda x: x["position"])
+    if not allowRemove:
+        for item in missingItems:
+            errors.append("Video '" + str(item["title"]) + "' (playlistItemId " + item["id"]
+                          + ") is in the playlist but missing from the CSV - save the playlist to CSV again,"
+                          + " or use --allow-remove to remove the videos without a row from the playlist")
 
     if errors:
         raise CsvValidationError(errors)
 
     renames = [(e["item"], e["title"]) for e in entries
                if e["item"] is not None and e["title"] != e["item"]["title"].strip()]
-    return entries, renames
+    removals = missingItems if allowRemove else []
+    return entries, renames, removals
 
 
 def checkNewVideosExist(newEntries, videoTitles):
@@ -387,19 +395,41 @@ def renameVideo(item, newTitle, dryRun, failures):
         failures.append("rename: " + str(item["title"]))
 
 
-def loadCsvToPlaylist(playlistId, csvFile, dryRun=False, delimiter=None):
+def removeVideos(playlistId, playlistItems, removals, dryRun, failures):
+    # Removes the playlist entries without a row (--allow-remove) and returns the entries that
+    # are still in the playlist, numbered 0, 1, 2 ... in their order, as YouTube numbers them now.
+    failedItems = []
+    if dryRun:
+        for item in removals:
+            print("[dry-run] Would remove '" + str(item["title"]) + "' from the playlist")
+        youtube_common.planChanges(len(removals))
+    elif removals:
+        for title in deleteItemsFromPlaylist(playlistId, removals, failedItems):
+            failures.append("remove: " + title)
+    removedIds = {item["id"] for item in removals} - {item["id"] for item in failedItems}
+    remaining = sorted([item for item in playlistItems if item["id"] not in removedIds], key=lambda x: x["position"])
+    for position, item in enumerate(remaining):
+        item["position"] = position
+    return remaining
+
+
+def loadCsvToPlaylist(playlistId, csvFile, dryRun=False, delimiter=None, allowRemove=False):
     rows = readCsvRows(csvFile, delimiter)
     playlistItems = loadItemsInPlayList(playlistId)
 
-    entries, renames = validateRows(rows, playlistItems)
+    entries, renames, removals = validateRows(rows, playlistItems, allowRemove)
     newEntries = [e for e in entries if e["item"] is None]
     videoTitles = loadVideoTitles([e["videoId"] for e in newEntries]) if newEntries else {}
     checkNewVideosExist(newEntries, videoTitles)
 
     print("CSV is valid: " + str(len(entries)) + " videos, " + str(len(newEntries)) + " to add, "
-          + str(len(renames)) + " to rename")
+          + str(len(renames)) + " to rename" + (", " + str(len(removals)) + " to remove" if allowRemove else ""))
 
     failures = []
+
+    # Remove the videos whose rows were deleted (only with --allow-remove). A video that could
+    # not be removed stays in the playlist, after the videos of the CSV.
+    playlistItems = removeVideos(playlistId, playlistItems, removals, dryRun, failures)
 
     # Rename videos
     for item, newTitle in renames:

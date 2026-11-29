@@ -8,6 +8,8 @@ import shutil
 import tempfile
 import unittest
 
+from googleapiclient.errors import HttpError
+
 from helpers import FakeYouTubeTestCase
 from yt_playlist_manager.playlist_csv import (CsvValidationError, parseVideoId, savePlaylistToCsv, loadCsvToPlaylist,
                                               readCsvRows, parseDelimiter)
@@ -254,7 +256,7 @@ class CsvToYoutubeTest(CsvTestCase):
         rows = [["", NEW_VIDEO, ""], ["Own title", OTHER_VIDEO, ""]] + list(reversed(rows))
         self.writeRows(rows)
         self.api.writesLeft = 1
-        with self.assertRaises(Exception):
+        with self.assertRaises(HttpError):  # quotaExceeded
             loadCsvToPlaylist("PL", self.csvFile)
         self.assertEqual(self.api.countCalls("insert"), 1)
         self.api.writesLeft = None
@@ -295,6 +297,49 @@ class CsvToYoutubeValidationTest(CsvTestCase):
 
     def test_video_missing_from_csv(self):
         self.assertRejected(self.savedRows()[1:], "missing from the CSV")
+        self.assertRejected(self.savedRows()[1:], "use --allow-remove")
+
+
+class CsvRemoveTest(CsvTestCase):
+
+    def loadWithRemove(self, rows, dryRun=False):
+        self.writeRows(rows)
+        return loadCsvToPlaylist("PL", self.csvFile, dryRun=dryRun, allowRemove=True)
+
+    def test_deleted_rows_remove_the_videos(self):
+        rows = self.savedRows()
+        self.assertTrue(self.loadWithRemove([rows[3], rows[0]]))   # keep the 4th and 1st, in that order
+        self.assertEqual(self.titlesIn("PL"), [self.titles[3], self.titles[0]])
+        self.assertEqual(self.api.countCalls("delete"), 2)
+        self.assertIn("2 to remove", self.output.getvalue())
+
+    def test_remove_add_and_reorder_together(self):
+        # Removing shifts the positions of the others: the new video and the moves must still
+        # land where the rows say.
+        rows = self.savedRows()
+        self.assertTrue(self.loadWithRemove([rows[2], ["", NEW_VIDEO, ""], rows[0]]))
+        self.assertEqual(self.titlesIn("PL"), [self.titles[2], "Brand new video", self.titles[0]])
+
+    def test_dry_run_changes_nothing(self):
+        rows = self.savedRows()
+        self.assertTrue(self.loadWithRemove(rows[1:], dryRun=True))
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("[dry-run] Would remove '" + self.titles[0] + "' from the playlist", self.output.getvalue())
+
+    def test_failed_removal_is_reported_and_the_rest_is_done(self):
+        rows = self.savedRows()
+        self.api.failDeleteFor.add(rows[0][2])
+        self.assertFalse(self.loadWithRemove([rows[3], rows[2], rows[1]]))
+        # The video that could not be removed stays, after the videos of the CSV.
+        self.assertEqual(self.titlesIn("PL"), [self.titles[3], self.titles[2], self.titles[1], self.titles[0]])
+        self.assertIn("remove: " + self.titles[0], self.output.getvalue())
+
+    def test_without_the_option_nothing_is_removed(self):
+        rows = self.savedRows()
+        self.writeRows(rows[1:])
+        with self.assertRaises(CsvValidationError):
+            loadCsvToPlaylist("PL", self.csvFile)
+        self.assertEqual(self.api.calls, [])
 
     def test_empty_title(self):
         rows = self.savedRows()

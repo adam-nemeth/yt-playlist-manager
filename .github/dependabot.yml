@@ -1,0 +1,23 @@
+# Opens a pull request once a month when a new version of a pinned package or GitHub Action
+# is out. The Tests workflow runs on each pull request, so an update that breaks something
+# shows up there before it is merged.
+version: 2
+updates:
+  # src/requirements.txt (Google API packages, pinned for the tests) and
+  # src/requirements-lint.txt (ruff, pinned for the lint check)
+  - package-ecosystem: pip
+    directory: "/src"
+    schedule:
+      interval: monthly
+    groups:
+      python-packages:
+        patterns: ["*"]
+
+  # actions/checkout, actions/setup-python, ... in .github/workflows
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
