@@ -8,4 +8,4 @@
 #
 # Do not edit this by hand: tools/release.py sets it when it makes a release.
 # "0.0.0.dev0" means that this code has not been released yet.
-__version__ = "0.0.0.dev0"
+__version__ = "2026.11.29.1"
