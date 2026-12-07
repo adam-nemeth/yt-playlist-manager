@@ -11,6 +11,9 @@
 #   title           - the video title (edit this to rename the video)
 #   videoId         - YouTube video ID (do not edit for existing rows)
 #   playlistItemId  - ID of the playlist entry, used to match the rows (do not edit)
+#   description     - optional, written by youtube-to-csv --descriptions: the video description
+#                     (edit this to change it). An empty cell changes nothing, so a description
+#                     cannot be cleared this way. Without this column descriptions are not touched.
 #
 # Adding a new video: insert a row where the video should be, with a videoId (the
 # 11 character ID or a YouTube link such as https://www.youtube.com/watch?v=... or
@@ -29,8 +32,9 @@
 #
 # The csv-to-youtube mode validates the whole CSV before changing anything. It stops with an
 # error if a row does not belong to the playlist or appears twice, a video of the
-# playlist is missing from the CSV (unless --allow-remove), or a new video does not exist or
-# is already in the playlist.
+# playlist is missing from the CSV (unless --allow-remove), a new video does not exist or
+# is already in the playlist, or a title or description would be rejected by YouTube or is an
+# error value of the spreadsheet program (such as Excel's #NAME?).
 
 import csv
 import io
@@ -40,11 +44,13 @@ import shutil
 import sys
 
 from . import youtube_common
-from .youtube_common import (loadItemsInPlayList, modifyVideoTitle, reorderPlaylist, deleteItemsFromPlaylist,
-                             insertVideoToPlaylist, loadVideoTitles, isQuotaError)
+from .youtube_common import (loadItemsInPlayList, modifyVideo, reorderPlaylist, deleteItemsFromPlaylist,
+                             insertVideoToPlaylist, loadVideoSnippets, isQuotaError, titleError, descriptionError,
+                             normalizeDescription)
 
 COLUMNS = ["title", "videoId", "playlistItemId"]
 REQUIRED_COLUMNS = ["title", "videoId", "playlistItemId"]
+DESCRIPTION_COLUMN = "description"   # optional: only with it are descriptions changed
 
 # Columns of the old CSV format. The row order now sets the position, so a CSV that
 # still has an index column is rejected instead of silently ignoring edited indexes.
@@ -64,9 +70,14 @@ AUTO_DELIMITER = "auto"
 # The separators csv-to-youtube recognizes by itself when no --delimiter is given.
 DETECTED_DELIMITERS = ",;\t|"
 
-# YouTube rejects titles longer than 100 characters or containing '<' or '>'.
-MAX_TITLE_LENGTH = 100
-FORBIDDEN_TITLE_CHARS = "<>"
+# What Excel or LibreOffice writes instead of a cell it could not show as text. When Excel opens a
+# CSV file, it takes a cell that starts with =, +, - or @ for a formula, so a description such as
+# "- 00:00 Intro" or "@channel" becomes #NAME?. Saved back to YouTube it would replace the real
+# text, so a changed title or description with such a value is refused.
+SPREADSHEET_ERROR_PATTERN = re.compile(r"^(#NAME\?|#VALUE!|#REF!|#DIV/0!|#N/A|#NULL!|#NUM!|#SPILL!|#CALC!|Err:\d{3})$",
+                                       re.IGNORECASE)
+
+LINE_BREAK_PATTERN = re.compile(r"\r\n|\r|\n")
 
 # A YouTube video ID is 11 characters: letters, digits, '-' and '_'.
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -165,24 +176,27 @@ def delimiterName(delimiter):
     return "'" + delimiter + "'"
 
 
-def titleError(title):
-    # Returns the problem with a title, or None if YouTube accepts it.
-    if len(title) > MAX_TITLE_LENGTH:
-        return "title is longer than " + str(MAX_TITLE_LENGTH) + " characters"
-    if any(c in title for c in FORBIDDEN_TITLE_CHARS):
-        return "title must not contain '<' or '>'"
-    return None
+def spreadsheetError(value, column):
+    # Returns the problem if a cell holds an error value of the spreadsheet program instead of text.
+    if not SPREADSHEET_ERROR_PATTERN.match(value.strip()):
+        return None
+    return (column + " is '" + value.strip() + "', an error of the spreadsheet program, not text. Excel shows it for"
+            " a cell that starts with =, +, - or @, and the real text is no longer in the file. Export the playlist"
+            " again, then open it in Excel with Data > From Text/CSV and set this column to Text, or edit it in"
+            " LibreOffice or a text editor")
 
 
 # ------------------------------------------------
 # youtube-to-csv
 
-def savePlaylistToCsv(playlistId, csvFile, delimiter=None):
+def savePlaylistToCsv(playlistId, csvFile, delimiter=None, descriptions=False):
     # delimiter=None: the separator Excel uses on this computer, else ','.
+    # descriptions=True adds a description column (the cell of a deleted or unavailable video is empty).
     if delimiter is None:
         delimiter = excelDelimiter()
     items = loadItemsInPlayList(playlistId)
     items = sorted(items, key=lambda x: x["position"])
+    snippets = loadVideoSnippets(item["resourceId"].get("videoId", "") for item in items) if descriptions else {}
 
     # Keep the previous file (it may contain edits that were not loaded yet).
     if os.path.exists(csvFile):
@@ -192,16 +206,17 @@ def savePlaylistToCsv(playlistId, csvFile, delimiter=None):
     # utf-8-sig writes a BOM, so Excel shows accented characters correctly.
     with open(csvFile, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f, delimiter=delimiter)
-        writer.writerow(COLUMNS)
+        writer.writerow(COLUMNS + ([DESCRIPTION_COLUMN] if descriptions else []))
         for item in items:
-            writer.writerow([
-                item["title"],
-                item["resourceId"].get("videoId", ""),
-                item["id"],
-            ])
+            videoId = item["resourceId"].get("videoId", "")
+            row = [item["title"], videoId, item["id"]]
+            if descriptions:
+                # The csv module quotes a description with line breaks, so it stays one cell.
+                row.append(snippets.get(videoId, {}).get("description", ""))
+            writer.writerow(row)
 
     print("Saved " + str(len(items)) + " videos of " + playlistId + " to " + csvFile
-          + " (separator: " + delimiterName(delimiter) + ")")
+          + " (separator: " + delimiterName(delimiter) + (", with descriptions" if descriptions else "") + ")")
 
 
 # ------------------------------------------------
@@ -244,8 +259,14 @@ def readCsvRows(csvFile, delimiter=None):
 
     rows = []
     for raw in reader:
-        # line_num is the file line the row ends on (the header is line 1).
-        lineNumber = reader.line_num
+        # line_num is the file line the row ends on (the header is line 1). A cell with line
+        # breaks (typically a description) spans several lines: errors name the line the row
+        # starts on.
+        lineBreaks = 0
+        for value in raw.values():
+            for text in (value if isinstance(value, list) else [value]):
+                lineBreaks += len(LINE_BREAK_PATTERN.findall(text or ""))
+        lineNumber = reader.line_num - lineBreaks
         row = {}
         for key, value in raw.items():
             if key is None:
@@ -260,12 +281,39 @@ def readCsvRows(csvFile, delimiter=None):
     return rows
 
 
-def validateRows(rows, playlistItems, allowRemove=False):
-    # Checks every row and returns the entries in the order of the rows, the list of renames
-    # of existing videos, and the playlist items to remove. Collects all problems before failing.
+def hasDescriptionColumn(rows):
+    return any(DESCRIPTION_COLUMN in row for row in rows)
+
+
+def rowDescription(row, item, currentDescriptions):
+    # The new description a row asks for, normalized, or None if it changes nothing: the file has
+    # no description column (currentDescriptions is None), the cell is empty, or it is the video's
+    # current description. Returns (description, problem).
+    if currentDescriptions is None:
+        return None, None
+    description = normalizeDescription(row.get(DESCRIPTION_COLUMN, ""))
+    if not description:
+        return None, None
+    if item is not None:
+        videoId = item["resourceId"].get("videoId", "")
+        if videoId not in currentDescriptions:
+            return None, "the video is deleted or not available, so its description cannot be changed"
+        if description == normalizeDescription(currentDescriptions[videoId]):
+            return None, None
+    problem = descriptionError(description) or spreadsheetError(description, "description")
+    if problem:
+        return None, problem
+    return description, None
+
+
+def validateRows(rows, playlistItems, allowRemove=False, currentDescriptions=None):
+    # Checks every row and returns the entries in the order of the rows, the changes of existing
+    # videos, and the playlist items to remove. Collects all problems before failing.
     # Each entry is a dict: item (the existing playlist item, or None for a new video),
-    # videoId, title, line. A video of the playlist without a row is an error, unless
-    # allowRemove is set: then it is removed from the playlist.
+    # videoId, title, description (the new one, or None to keep it), line. Each change is a dict:
+    # item, title and description (the new ones, or None to keep it). A video of the playlist
+    # without a row is an error, unless allowRemove is set: then it is removed from the playlist.
+    # currentDescriptions ({videoId: description}) is given when the CSV has a description column.
     errors = []
     itemsById = dict((item["id"], item) for item in playlistItems)
     playlistVideoIds = set(item["resourceId"].get("videoId", "") for item in playlistItems)
@@ -309,14 +357,18 @@ def validateRows(rows, playlistItems, allowRemove=False):
                 errors.append(prefix + "videoId " + videoIdText + " does not belong to playlistItemId " + itemId
                               + " (to add a new video, leave playlistItemId empty)")
                 continue
-            if not title.strip():
-                errors.append(prefix + "title is empty")
-                continue
             problem = titleError(title)
+            if not problem and title != item["title"].strip():
+                problem = spreadsheetError(title, "title")
             if problem:
                 errors.append(prefix + problem)
                 continue
-            entries.append({"item": item, "videoId": itemVideoId, "title": title, "line": line})
+            description, problem = rowDescription(row, item, currentDescriptions)
+            if problem:
+                errors.append(prefix + problem)
+                continue
+            entries.append({"item": item, "videoId": itemVideoId, "title": title, "description": description,
+                            "line": line})
         else:
             # New video to add
             if not videoIdText:
@@ -331,7 +383,7 @@ def validateRows(rows, playlistItems, allowRemove=False):
                 continue
             seenNewVideoIds[videoId] = line
             if title.strip():
-                problem = titleError(title)
+                problem = titleError(title) or spreadsheetError(title, "title")
                 if problem:
                     errors.append(prefix + problem)
                     continue
@@ -342,13 +394,23 @@ def validateRows(rows, playlistItems, allowRemove=False):
                 # Added by an earlier, interrupted run: treat it as the existing entry.
                 item = unclaimed[0]
                 seenItemIds[item["id"]] = line
-                entries.append({"item": item, "videoId": videoId,
-                                "title": title if title.strip() else item["title"], "line": line})
+                description, problem = rowDescription(row, item, currentDescriptions)
+                if problem:
+                    errors.append(prefix + problem)
+                    continue
+                entries.append({"item": item, "videoId": videoId, "title": title if title.strip() else item["title"],
+                                "description": description, "line": line})
                 continue
             if videoId in playlistVideoIds:
                 errors.append(prefix + "video " + videoId + " is already in the playlist")
                 continue
-            entries.append({"item": None, "videoId": videoId, "title": title, "line": line})
+            # A new video's description is compared with its current one once the video is loaded.
+            description, problem = rowDescription(row, None, currentDescriptions)
+            if problem:
+                errors.append(prefix + problem)
+                continue
+            entries.append({"item": None, "videoId": videoId, "title": title, "description": description,
+                            "line": line})
 
     missingItems = sorted([item for item in playlistItems if item["id"] not in seenItemIds],
                           key=lambda x: x["position"])
@@ -361,38 +423,54 @@ def validateRows(rows, playlistItems, allowRemove=False):
     if errors:
         raise CsvValidationError(errors)
 
-    renames = [(e["item"], e["title"]) for e in entries
-               if e["item"] is not None and e["title"] != e["item"]["title"].strip()]
+    changes = []
+    for e in entries:
+        if e["item"] is None:
+            continue
+        newTitle = e["title"] if e["title"] != e["item"]["title"].strip() else None
+        if newTitle is not None or e["description"] is not None:
+            changes.append({"item": e["item"], "title": newTitle, "description": e["description"]})
     removals = missingItems if allowRemove else []
-    return entries, renames, removals
+    return entries, changes, removals
 
 
-def checkNewVideosExist(newEntries, videoTitles):
+def checkNewVideosExist(newEntries, newVideos):
     # Fails if a new video does not exist (or is private / not visible to you).
     errors = []
     for entry in newEntries:
-        if entry["videoId"] not in videoTitles:
+        if entry["videoId"] not in newVideos:
             errors.append("Line " + str(entry["line"]) + ": video " + entry["videoId"]
                           + " does not exist or is not available")
     if errors:
         raise CsvValidationError(errors)
 
 
-def renameVideo(item, newTitle, dryRun, failures):
+def updateVideo(item, newTitle, newDescription, dryRun, failures):
+    # Renames the video and/or changes its description (None: keep it), in one update.
     videoId = item["resourceId"].get("videoId", "")
+    title = str(item["title"])
     if dryRun:
-        print("[dry-run] Would rename '" + str(item["title"]) + "' to '" + newTitle + "'")
-        youtube_common.planChanges(1, youtube_common.RENAME_COST)
+        if newTitle is not None:
+            print("[dry-run] Would rename '" + title + "' to '" + newTitle + "'")
+        if newDescription is not None:
+            print("[dry-run] Would change the description of '" + title + "'")
+        youtube_common.planChanges(1, youtube_common.VIDEO_UPDATE_COST)
         return
     try:
-        modifyVideoTitle(videoId, newTitle)
-        item["title"] = newTitle
+        modifyVideo(videoId, title=newTitle, description=newDescription)
+        if newTitle is not None:
+            item["title"] = newTitle
     except Exception as e:
         if isQuotaError(e):
             raise
         # Typically: the video belongs to another channel, or it is private/deleted.
-        print("ERROR renaming '" + str(item["title"]) + "': " + str(e))
-        failures.append("rename: " + str(item["title"]))
+        action = " and ".join(([] if newTitle is None else ["renaming"])
+                              + ([] if newDescription is None else ["changing the description of"]))
+        print("ERROR " + action + " '" + title + "': " + str(e))
+        if newTitle is not None:
+            failures.append("rename: " + title)
+        if newDescription is not None:
+            failures.append("description: " + title)
 
 
 def removeVideos(playlistId, playlistItems, removals, dryRun, failures):
@@ -417,13 +495,23 @@ def loadCsvToPlaylist(playlistId, csvFile, dryRun=False, delimiter=None, allowRe
     rows = readCsvRows(csvFile, delimiter)
     playlistItems = loadItemsInPlayList(playlistId)
 
-    entries, renames, removals = validateRows(rows, playlistItems, allowRemove)
-    newEntries = [e for e in entries if e["item"] is None]
-    videoTitles = loadVideoTitles([e["videoId"] for e in newEntries]) if newEntries else {}
-    checkNewVideosExist(newEntries, videoTitles)
+    # With a description column, the current descriptions show which ones the file changes.
+    currentDescriptions = None
+    if hasDescriptionColumn(rows):
+        snippets = loadVideoSnippets(item["resourceId"].get("videoId", "") for item in playlistItems)
+        currentDescriptions = dict((videoId, snippet.get("description", "")) for videoId, snippet in snippets.items())
 
+    entries, changes, removals = validateRows(rows, playlistItems, allowRemove, currentDescriptions)
+    newEntries = [e for e in entries if e["item"] is None]
+    newVideos = loadVideoSnippets([e["videoId"] for e in newEntries]) if newEntries else {}
+    checkNewVideosExist(newEntries, newVideos)
+
+    renameCount = sum(1 for change in changes if change["title"] is not None)
+    descriptionCount = sum(1 for change in changes if change["description"] is not None)
     print("CSV is valid: " + str(len(entries)) + " videos, " + str(len(newEntries)) + " to add, "
-          + str(len(renames)) + " to rename" + (", " + str(len(removals)) + " to remove" if allowRemove else ""))
+          + str(renameCount) + " to rename"
+          + (", " + str(descriptionCount) + " descriptions to change" if currentDescriptions is not None else "")
+          + (", " + str(len(removals)) + " to remove" if allowRemove else ""))
 
     failures = []
 
@@ -431,15 +519,15 @@ def loadCsvToPlaylist(playlistId, csvFile, dryRun=False, delimiter=None, allowRe
     # not be removed stays in the playlist, after the videos of the CSV.
     playlistItems = removeVideos(playlistId, playlistItems, removals, dryRun, failures)
 
-    # Rename videos
-    for item, newTitle in renames:
-        renameVideo(item, newTitle, dryRun, failures)
+    # Rename videos and change descriptions (one update per video)
+    for change in changes:
+        updateVideo(change["item"], change["title"], change["description"], dryRun, failures)
 
     # Add new videos to the end of the playlist; the reorder below moves them to their row's position.
     nextPosition = len(playlistItems)
     for entry in newEntries:
         videoId = entry["videoId"]
-        videoTitle = videoTitles[videoId]
+        videoTitle = newVideos[videoId]["title"]
         if dryRun:
             print("[dry-run] Would add '" + videoTitle + "' (" + videoId + ")")
             youtube_common.planChanges(1)
@@ -459,8 +547,12 @@ def loadCsvToPlaylist(playlistId, csvFile, dryRun=False, delimiter=None, allowRe
         playlistItems.append(item)
         nextPosition += 1
 
-        if entry["title"] and entry["title"] != videoTitle.strip():
-            renameVideo(item, entry["title"], dryRun, failures)
+        newTitle = entry["title"] if entry["title"] and entry["title"] != videoTitle.strip() else None
+        newDescription = entry["description"]
+        if newDescription == normalizeDescription(newVideos[videoId].get("description", "")):
+            newDescription = None
+        if newTitle is not None or newDescription is not None:
+            updateVideo(item, newTitle, newDescription, dryRun, failures)
 
     # Move videos to their new positions (videos that could not be added are left out)
     orderedItems = [e["item"] for e in entries if e["item"] is not None]

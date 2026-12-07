@@ -334,6 +334,47 @@ class PlaylistManagerTest(FakeYouTubeTestCase):
         self.authenticate.assert_not_called()
         self.assertEqual(self.titlesIn("PL"), ["Video 1"])
 
+    def test_replace_in_descriptions(self):
+        a, b = self.addVideos(["a", "b"])
+        self.api.videoSnippets[a]["description"] = "Old channel link"
+        self.api.addPlaylist("PL", [a, b])
+        self.assertEqual(self.runCommand("replace", "PL", "Old", "New", "--field", "description", "--dry-run"), 0)
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("(2 to read, 51 for the changes)", self.output.getvalue())
+        self.assertEqual(self.runCommand("replace", "PL", "Old", "New", "--field", "description"), 0)
+        self.assertEqual(self.api.videoSnippets[a]["description"], "New channel link")
+        self.assertEqual(self.titlesIn("PL"), ["a", "b"])
+
+    def test_replace_that_youtube_would_reject_exits_with_1_and_changes_nothing(self):
+        self.api.addPlaylist("PL", self.addVideos(["Video 1", "Video 2"]))
+        self.assertEqual(self.runCommand("replace", "PL", "Video", "<Video>"), 1)
+        self.assertEqual(self.api.calls, [])
+        output = self.output.getvalue()
+        self.assertIn("YouTube would reject these changes, nothing was changed:", output)
+        self.assertIn("'Video 2': the new title must not contain '<' or '>'", output)
+        self.assertIn("Quota used:", output)
+
+    def test_descriptions_in_excel(self):
+        a, b = self.addVideos(["a", "b"])
+        self.api.videoSnippets[a]["description"] = "Line 1\nLine 2"
+        self.api.addPlaylist("PL", [a, b])
+        csvFile = os.path.join(self.folder, "pl.csv")
+        self.assertEqual(self.runCommand("youtube-to-csv", "PL", csvFile, "--descriptions"), 0)
+        with open(csvFile, encoding="utf-8-sig") as f:
+            content = f.read()
+        self.assertTrue(content.startswith("title;videoId;playlistItemId;description"))
+        with open(csvFile, "w", encoding="utf-8-sig", newline="") as f:
+            f.write(content.replace("Line 2", "Line 2 changed"))
+        self.assertEqual(self.runCommand("csv-to-youtube", "PL", csvFile), 0)
+        self.assertEqual(self.api.videoSnippets[a]["description"], "Line 1\nLine 2 changed")
+        self.assertEqual(self.api.countCalls("videoUpdate"), 1)
+
+    def test_help_explains_the_description_options(self):
+        parser = PlaylistManager.createParser()
+        subparsers = parser._subparsers._group_actions[0].choices
+        self.assertIn("--field {title,description}", subparsers["replace"].format_help())
+        self.assertIn("--descriptions", subparsers["youtube-to-csv"].format_help())
+
     def test_hungarian_output_to_a_file_or_pipe_does_not_crash(self):
         # Run the real script in a new process with its output going to a pipe, without
         # PYTHONIOENCODING, like "MyPlaylists.cmd > log.txt". The error message

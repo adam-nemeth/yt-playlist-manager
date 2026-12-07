@@ -19,19 +19,23 @@
 #                     yt-playlist-manager merge --target <targetPlaylistId> --sources <id1> <id2> ...
 #
 #   youtube-to-csv  Save the videos of a playlist to a CSV file, one row per video, in playlist
-#                   order (an existing CSV file is kept as <csvFile>.bak)
-#                     yt-playlist-manager youtube-to-csv <playlistId> <csvFile>
+#                   order (an existing CSV file is kept as <csvFile>.bak). --descriptions adds a
+#                   description column.
+#                     yt-playlist-manager youtube-to-csv <playlistId> <csvFile> [--descriptions]
 #
-#   csv-to-youtube  Rename videos, add new videos and move them to new positions exactly as an
-#                   edited CSV file says (the order of the rows sets the order of the videos).
-#                   To add a video, insert a row with a videoId or YouTube link where the video
-#                   should be, and leave playlistItemId empty. To remove a video, delete its
-#                   row and add --allow-remove.
+#   csv-to-youtube  Rename videos, change descriptions, add new videos and move them to new
+#                   positions exactly as an edited CSV file says (the order of the rows sets the
+#                   order of the videos). To add a video, insert a row with a videoId or YouTube
+#                   link where the video should be, and leave playlistItemId empty. To remove a
+#                   video, delete its row and add --allow-remove. Descriptions only change if the
+#                   file has a description column, and an empty description cell changes nothing.
 #                     yt-playlist-manager csv-to-youtube <playlistId> <csvFile> [--allow-remove] [--dry-run]
 #
-#   replace         Find and replace a text in the titles of a playlist's videos: every place the
-#                   text appears is replaced, the rest of the title stays as it is
-#                     yt-playlist-manager replace <playlistId> <fromText> <toText> [--dry-run]
+#   replace         Find and replace a text in the titles (or, with --field description, the
+#                   descriptions) of a playlist's videos: every place the text appears is
+#                   replaced, the rest stays as it is. Every new text is checked before anything
+#                   is changed.
+#                     yt-playlist-manager replace <playlistId> <fromText> <toText> [--field title|description] [--dry-run]
 #
 #   clean           Remove unavailable videos (deleted, or private videos of other channels)
 #                     yt-playlist-manager clean <playlistId> [<playlistId> ...] [--dry-run]
@@ -59,7 +63,7 @@ from google.auth.exceptions import RefreshError
 
 from . import youtube_common
 from .youtube_common import (sortPlaylist, sortItems, syncToTargetPlaylist, planSync, syncedTargetItems,
-                             replaceInTitle)
+                             replaceText, InvalidChangesError)
 from .playlist_csv import (CsvValidationError, readCsvRows, savePlaylistToCsv, loadCsvToPlaylist,
                            parseDelimiter, AUTO_DELIMITER)
 from .version import __version__
@@ -102,7 +106,7 @@ def runSyncOrMerge(args):
 
 
 def runYoutubeToCsv(args):
-    savePlaylistToCsv(args.playlistId, args.csvFile, delimiter=args.delimiter)
+    savePlaylistToCsv(args.playlistId, args.csvFile, delimiter=args.delimiter, descriptions=args.descriptions)
 
 
 def runCsvToYoutube(args):
@@ -119,9 +123,16 @@ def runCsvToYoutube(args):
 
 
 def runReplace(args):
-    failures = replaceInTitle(args.playlistId, args.fromText, args.toText, dryRun=args.dryRun)
+    try:
+        failures = replaceText(args.playlistId, args.fromText, args.toText, field=args.field, dryRun=args.dryRun)
+    except InvalidChangesError as e:
+        print("ERROR: YouTube would reject these changes, nothing was changed:")
+        for error in e.errors:
+            print("  " + error)
+        sys.exit(1)
     if failures:
-        print(str(len(failures)) + " video(s) could not be renamed:")
+        print(str(len(failures)) + " video(s) could not be "
+              + ("renamed:" if args.field == youtube_common.TITLE else "changed:"))
         for title in failures:
             print("  " + title)
         sys.exit(2)
@@ -185,7 +196,7 @@ def delimiterArgument(text):
 def createParser():
     parser = argparse.ArgumentParser(
         prog="yt-playlist-manager",
-        description="Sort, sync, bulk-rename and spreadsheet-edit your YouTube playlists.",
+        description="Sort, sync, bulk-edit and spreadsheet-edit your YouTube playlists.",
         epilog="Credentials folder: " + youtube_common.CONFIG_DIR
                + " (change it with the " + youtube_common.CONFIG_DIR_VARIABLE + " environment variable)")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
@@ -227,9 +238,13 @@ def createParser():
                                     help="Separator between the cells: auto (default: the one Excel uses on this "
                                          "computer, or ',' if it cannot be detected), comma, semicolon, tab, pipe, "
                                          "or a single character")
+    youtubeToCsvParser.add_argument("--descriptions", action="store_true",
+                                    help="Also write the video descriptions, in a description column, to edit them "
+                                         "(1 extra quota unit per 50 videos)")
     youtubeToCsvParser.set_defaults(func=runYoutubeToCsv)
 
-    csvToYoutubeParser = subparsers.add_parser("csv-to-youtube", help="Rename, add and reorder videos exactly as a CSV file says")
+    csvToYoutubeParser = subparsers.add_parser("csv-to-youtube", help="Rename, change descriptions, add and reorder "
+                                                                      "videos exactly as a CSV file says")
     csvToYoutubeParser.add_argument("playlistId", metavar="playlist", type=playlistArgument, help="ID or link of the playlist")
     csvToYoutubeParser.add_argument("csvFile", help="CSV file to read")
     csvToYoutubeParser.add_argument("--delimiter", type=delimiterArgument, default=None,
@@ -242,11 +257,14 @@ def createParser():
                                     help="Only print what would change, do not modify anything")
     csvToYoutubeParser.set_defaults(func=runCsvToYoutube)
 
-    replaceParser = subparsers.add_parser("replace", help="Find and replace a text in the video titles of a playlist "
-                                                          "(only the matching text changes, the rest of the title stays)")
+    replaceParser = subparsers.add_parser("replace", help="Find and replace a text in the video titles or descriptions of "
+                                                          "a playlist (only the matching text changes, the rest stays)")
     replaceParser.add_argument("playlistId", metavar="playlist", type=playlistArgument, help="ID or link of the playlist")
     replaceParser.add_argument("fromText", help="Text to replace")
     replaceParser.add_argument("toText", help="Replacement text (can be \"\" to remove)")
+    replaceParser.add_argument("--field", choices=[youtube_common.TITLE, youtube_common.DESCRIPTION],
+                               default=youtube_common.TITLE,
+                               help="Replace in the video titles (default) or in the video descriptions")
     replaceParser.add_argument("--dry-run", action="store_true", dest="dryRun",
                                help="Only print what would change, do not modify anything")
     replaceParser.set_defaults(func=runReplace)

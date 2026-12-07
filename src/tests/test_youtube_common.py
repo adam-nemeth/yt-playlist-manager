@@ -20,7 +20,8 @@ from fake_youtube import FakeYouTube
 from yt_playlist_manager import youtube_common
 from yt_playlist_manager.youtube_common import (getSortKeyOfVideo, planReorder, reorderPlaylist, sortPlaylist,
                             syncToTargetPlaylist, modifyVideoTitle, replaceInTitle,
-                            loadItemsInPlayList)
+                            loadItemsInPlayList, modifyVideo, replaceText, descriptionError,
+                            normalizeDescription, InvalidChangesError, DESCRIPTION)
 
 
 def sortedTitles(titles):
@@ -268,6 +269,113 @@ class RenameTest(FakeYouTubeTestCase):
     def test_replace_in_title_dry_run_sends_nothing(self):
         self.api.addPlaylist("PL", self.addVideos(["clip.mp4"]))
         replaceInTitle("PL", ".mp4", "", dryRun=True)
+        self.assertEqual(self.api.calls, [])
+
+    def test_replace_in_title_refuses_too_long_titles_before_changing_anything(self):
+        self.api.addPlaylist("PL", self.addVideos(["short x", "x" * 60]))
+        with self.assertRaises(InvalidChangesError) as raised:
+            replaceInTitle("PL", "x", "xx")
+        self.assertEqual(len(raised.exception.errors), 1)
+        self.assertIn("the new title is longer than 100 characters", raised.exception.errors[0])
+        self.assertEqual(self.api.calls, [], "the short title must not be renamed either")
+
+    def test_replace_in_title_refuses_empty_titles_and_angle_brackets(self):
+        self.api.addPlaylist("PL", self.addVideos(["draft", "a draft"]))
+        with self.assertRaises(InvalidChangesError) as raised:
+            replaceInTitle("PL", "draft", "")
+        self.assertIn("'draft': the new title is empty", raised.exception.errors)
+        with self.assertRaises(InvalidChangesError):
+            replaceInTitle("PL", "draft", "<b>")
+        self.assertEqual(self.api.calls, [])
+
+    def test_replace_warns_when_a_second_run_would_change_the_videos_again(self):
+        self.api.addPlaylist("PL", self.addVideos(["Trip 2025"]))
+        replaceInTitle("PL", "2025", "2025/2026", dryRun=True)
+        self.assertIn("after two runs, '2025' becomes '2025/2026/2026'", self.output.getvalue())
+        self.output.truncate(0)
+        replaceInTitle("PL", "2025", "2026", dryRun=True)
+        self.assertNotIn("WARNING", self.output.getvalue())
+
+
+class DescriptionTest(FakeYouTubeTestCase):
+
+    def addVideo(self, videoId, title, description, **options):
+        self.api.addVideo(videoId, title, description=description, **options)
+        return videoId
+
+    def test_change_description_keeps_title_tags_and_category(self):
+        self.addVideo("abcdefghijk", "Title", "Old text", tags=["x"])
+        modifyVideo("abcdefghijk", description="New text")
+        snippet = self.api.videoSnippets["abcdefghijk"]
+        self.assertEqual(snippet["description"], "New text")
+        self.assertEqual(snippet["title"], "Title")
+        self.assertEqual(snippet["tags"], ["x"])
+        self.assertEqual(snippet["categoryId"], "22")
+
+    def test_title_and_description_are_one_update(self):
+        self.addVideo("abcdefghijk", "Old", "Old text")
+        modifyVideo("abcdefghijk", title="New", description="New text")
+        self.assertEqual(self.api.countCalls("videoUpdate"), 1)
+        self.assertEqual(youtube_common.quotaUsed, 51)
+        snippet = self.api.videoSnippets["abcdefghijk"]
+        self.assertEqual((snippet["title"], snippet["description"]), ("New", "New text"))
+
+    def test_description_limits(self):
+        self.assertIsNone(descriptionError("é" * 2500))           # 5,000 bytes
+        self.assertIn("longer than 5,000 bytes", descriptionError("é" * 2501))
+        self.assertIn("'<' or '>'", descriptionError("a <b> c"))
+        self.assertIsNone(descriptionError(""))
+
+    def test_normalize_description(self):
+        self.assertEqual(normalizeDescription("  a\r\nb\rc \n\n"), "a\nb\nc")
+
+    def test_replace_in_descriptions(self):
+        a = self.addVideo("aaaaaaaaaaa", "A 2025", "Filmed in 2025.\nMore in 2025.")
+        b = self.addVideo("bbbbbbbbbbb", "B", "Nothing to change")
+        self.api.addPlaylist("PL", [a, b, a])    # a twice: changed once
+        self.assertEqual(replaceText("PL", "2025", "2026", field=DESCRIPTION), [])
+        self.assertEqual(self.api.videoSnippets[a]["description"], "Filmed in 2026.\nMore in 2026.")
+        self.assertEqual(self.api.videoSnippets[a]["title"], "A 2025", "the title must not change")
+        self.assertEqual(self.api.countCalls("videoUpdate"), 1)
+        # Read the playlist (1) and the descriptions (1), then read and update one video (51).
+        self.assertEqual(youtube_common.quotaUsed, 53)
+
+    def test_replace_in_descriptions_dry_run(self):
+        a = self.addVideo("aaaaaaaaaaa", "A", "x" * 50 + " Filmed in 2025 in Rome, 2025 " + "y" * 50)
+        self.api.addPlaylist("PL", [a])
+        replaceText("PL", "2025", "2026", field=DESCRIPTION, dryRun=True)
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(youtube_common.quotaPlanned, 51)
+        output = self.output.getvalue()
+        self.assertIn("[dry-run] Would change the description of 'A' in 2 place(s): '...", output)
+        self.assertIn("Filmed in 2025 in Rome, 2025", output)
+        self.assertIn("Filmed in 2026 in Rome, 2026", output)
+
+    def test_replace_in_descriptions_skips_foreign_and_unavailable_videos(self):
+        mine = self.addVideo("mine0000001", "Mine", "Old link")
+        foreign = self.addVideo("foreign0001", "Foreign", "Old link")
+        self.api.addPlaylist("PL", [mine, foreign, "gone0000001"])
+        self.api.failRenameFor.add(foreign)
+        self.assertEqual(replaceText("PL", "Old", "New", field=DESCRIPTION), ["Foreign"])
+        self.assertEqual(self.api.videoSnippets[mine]["description"], "New link")
+
+    def test_replace_in_descriptions_refuses_invalid_results_before_changing_anything(self):
+        a = self.addVideo("aaaaaaaaaaa", "A", "link")
+        b = self.addVideo("bbbbbbbbbbb", "B", "x" * 4990 + " link")
+        self.api.addPlaylist("PL", [a, b])
+        with self.assertRaises(InvalidChangesError) as raised:
+            replaceText("PL", "link", "a longer link", field=DESCRIPTION)
+        self.assertEqual(raised.exception.errors,
+                         ["'B': the new description is longer than 5,000 bytes (about 5,000 characters;"
+                          " accented letters and emoji count as 2-4)"])
+        with self.assertRaises(InvalidChangesError):
+            replaceText("PL", "link", "<a>", field=DESCRIPTION)
+        self.assertEqual(self.api.calls, [])
+
+    def test_replace_that_only_changes_spaces_at_the_end_is_no_change(self):
+        a = self.addVideo("aaaaaaaaaaa", "A", "Text")
+        self.api.addPlaylist("PL", [a])
+        replaceText("PL", "Text", "Text  \n", field=DESCRIPTION)
         self.assertEqual(self.api.calls, [])
 
 

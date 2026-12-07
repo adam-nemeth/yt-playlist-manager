@@ -3,6 +3,27 @@
 Versions are `vYYYY.MM.DD.N`: the release date, then a build number that counts every
 release ever made and never resets (see [Versioning](README.md#versioning)).
 
+## Unreleased
+
+- Video descriptions can be edited:
+  - `replace --field description` finds and replaces text in the descriptions of a
+    playlist's videos, for example to update a link in all of them. The dry run shows the
+    text around each match.
+  - `youtube-to-csv --descriptions` adds a `description` column, and `csv-to-youtube` applies
+    the edited descriptions. Without the column, descriptions are not touched, and an empty
+    cell keeps the description. A video whose title and description both change is updated
+    once (51 quota units).
+- `replace` checks every new title or description before changing anything. If YouTube
+  would reject any of them (too long, empty title, `<` or `>`), it lists them and stops
+  with exit code 1. Before, such titles failed one by one during the run.
+- `replace` warns when the new text contains the old text (`2025` → `2025/2026`), because
+  running it again would change the videos a second time. It also changes a video that is
+  in the playlist twice only once.
+- `csv-to-youtube` refuses a changed title or description that is a spreadsheet error value
+  such as `#NAME?`. This is what Excel shows for a cell that starts with `-`, `+`, `=` or
+  `@`, and it used to be sent to YouTube as the new text.
+- CSV errors now name the line where the row starts, also when a cell spans several lines.
+
 ## v2026.11.29.1 (2026-11-29)
 
 - First release: the `sort`, `merge`, `sync`, `youtube-to-csv`, `csv-to-youtube`, `replace`

@@ -11,6 +11,7 @@ import unittest
 from googleapiclient.errors import HttpError
 
 from helpers import FakeYouTubeTestCase
+from yt_playlist_manager import youtube_common
 from yt_playlist_manager.playlist_csv import (CsvValidationError, parseVideoId, savePlaylistToCsv, loadCsvToPlaylist,
                                               readCsvRows, parseDelimiter)
 # The real detection (FakeYouTubeTestCase replaces it with a fixed separator during each test).
@@ -432,6 +433,178 @@ class CsvRemoveTest(CsvTestCase):
         with self.assertRaises(CsvValidationError) as raised:
             loadCsvToPlaylist("PL", self.csvFile)
         self.assertGreaterEqual(len(raised.exception.errors), 4)
+
+
+class CsvDescriptionTest(CsvTestCase):
+
+    HEADER = ("title", "videoId", "playlistItemId", "description")
+
+    def setUp(self):
+        CsvTestCase.setUp(self)
+        self.descriptions = ["Első sor\nMásodik sor; with, separators", 'Says "hi"\n\nhttps://example.com',
+                             "", "- 00:00 Intro\n- 01:00 Rome"]
+        for videoId, description in zip(self.videoIds, self.descriptions):
+            self.api.videoSnippets[videoId]["description"] = description
+
+    def savedRows(self):
+        savePlaylistToCsv("PL", self.csvFile, descriptions=True)
+        return self.readRows()[1:]
+
+    def load(self, rows, **options):
+        self.writeRows(rows, header=self.HEADER)
+        return loadCsvToPlaylist("PL", self.csvFile, **options)
+
+    def descriptionsIn(self):
+        return [self.api.videoSnippets[v]["description"] for v in self.api.videoIdsIn("PL")]
+
+    def test_export_writes_descriptions_only_when_asked(self):
+        savePlaylistToCsv("PL", self.csvFile)
+        self.assertEqual(self.readRows()[0], ["title", "videoId", "playlistItemId"])
+        rows = self.savedRows()
+        self.assertEqual(self.readRows()[0], list(self.HEADER))
+        self.assertEqual([r[3] for r in rows], self.descriptions)
+        self.assertIn("with descriptions", self.output.getvalue())
+
+    def test_saved_descriptions_load_back_without_changes_with_every_separator(self):
+        for delimiter in [",", ";", "\t", "|"]:
+            savePlaylistToCsv("PL", self.csvFile, delimiter=delimiter, descriptions=True)
+            self.assertTrue(loadCsvToPlaylist("PL", self.csvFile), repr(delimiter))
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("0 descriptions to change", self.output.getvalue())
+
+    def test_windows_line_breaks_and_spaces_at_the_ends_are_not_a_change(self):
+        rows = self.savedRows()
+        for row in rows:
+            row[3] = " " + row[3].replace("\n", "\r\n") + "  \r\n"
+        self.assertTrue(self.load(rows))
+        self.assertEqual(self.api.calls, [])
+
+    def test_edited_description_is_changed(self):
+        rows = self.savedRows()
+        rows[0][3] = "New first line\r\nNew second line\r\n"
+        self.assertTrue(self.load(rows))
+        self.assertEqual(self.descriptionsIn()[0], "New first line\nNew second line")
+        self.assertEqual(self.titlesIn("PL"), self.titles)
+        self.assertEqual(self.api.countCalls("videoUpdate"), 1)
+        self.assertIn("0 to rename, 1 descriptions to change", self.output.getvalue())
+
+    def test_new_title_and_description_of_a_video_are_one_update(self):
+        rows = self.savedRows()
+        rows[1][0] = "New title"
+        rows[1][3] = "New text"
+        self.assertTrue(self.load(rows))
+        self.assertEqual(self.titlesIn("PL")[1], "New title")
+        self.assertEqual(self.descriptionsIn()[1], "New text")
+        self.assertEqual(self.api.countCalls("videoUpdate"), 1)
+
+    def test_empty_cell_keeps_the_description(self):
+        rows = self.savedRows()
+        for row in rows:
+            row[3] = " "
+        self.assertTrue(self.load(rows))
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.descriptionsIn(), self.descriptions)
+
+    def test_without_the_column_descriptions_are_not_read_or_changed(self):
+        savePlaylistToCsv("PL", self.csvFile)
+        youtube_common.quotaUsed = 0
+        self.assertTrue(loadCsvToPlaylist("PL", self.csvFile))
+        self.assertEqual(self.api.calls, [])
+        self.assertNotIn("descriptions to change", self.output.getvalue())
+        self.assertEqual(youtube_common.quotaUsed, 1, "only the playlist may be read")
+
+    def test_reading_the_descriptions_costs_one_unit_per_50_videos(self):
+        self.savedRows()
+        youtube_common.quotaUsed = 0
+        loadCsvToPlaylist("PL", self.csvFile)
+        self.assertEqual(youtube_common.quotaUsed, 2)   # the playlist, then the descriptions
+
+    def test_new_video_with_a_description(self):
+        rows = self.savedRows()
+        rows.append(["", NEW_VIDEO, "", "Description of the new video"])
+        rows.append(["", OTHER_VIDEO, "", ""])
+        self.assertTrue(self.load(rows))
+        self.assertEqual(self.api.videoSnippets[NEW_VIDEO]["description"], "Description of the new video")
+        self.assertEqual(self.api.videoSnippets[NEW_VIDEO]["title"], "Brand new video")
+        self.assertEqual(self.api.countCalls("videoUpdate"), 1)
+
+    def test_new_video_with_its_own_description_is_not_updated(self):
+        self.api.videoSnippets[NEW_VIDEO]["description"] = "Already this"
+        self.assertTrue(self.load(self.savedRows() + [["", NEW_VIDEO, "", "Already this\r\n"]]))
+        self.assertEqual(self.api.countCalls("videoUpdate"), 0)
+
+    def test_dry_run_changes_nothing(self):
+        rows = self.savedRows()
+        rows[0][3] = "Changed"
+        self.assertTrue(self.load(rows, dryRun=True))
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("[dry-run] Would change the description of '" + self.titles[0] + "'", self.output.getvalue())
+
+    def test_failed_description_change_is_reported(self):
+        self.api.failRenameFor.add(self.videoIds[0])
+        rows = self.savedRows()
+        rows[0][3] = "Not my video"
+        self.assertFalse(self.load(rows))
+        output = self.output.getvalue()
+        self.assertIn("ERROR changing the description of '" + self.titles[0] + "'", output)
+        self.assertIn("description: " + self.titles[0], output)
+
+    def test_interrupted_run_continues_when_run_again(self):
+        rows = self.savedRows()
+        for row in rows:
+            row[3] = "Changed: " + row[0]
+        self.writeRows(rows, header=self.HEADER)
+        self.api.writesLeft = 2
+        with self.assertRaises(HttpError):  # quotaExceeded
+            loadCsvToPlaylist("PL", self.csvFile)
+        self.api.writesLeft = None
+        self.assertTrue(loadCsvToPlaylist("PL", self.csvFile))
+        self.assertEqual(self.descriptionsIn(), ["Changed: " + title for title in self.titles])
+        self.assertEqual(self.api.countCalls("videoUpdate"), 4, "no video may be updated twice")
+
+    def assertDescriptionRejected(self, rows, expectedMessage):
+        self.writeRows(rows, header=self.HEADER)
+        with self.assertRaises(CsvValidationError) as raised:
+            loadCsvToPlaylist("PL", self.csvFile)
+        self.assertTrue(any(expectedMessage in error for error in raised.exception.errors),
+                        "'" + expectedMessage + "' not in " + str(raised.exception.errors))
+        self.assertEqual(self.api.calls, [], "nothing may change when the CSV is invalid")
+
+    def test_too_long_description(self):
+        rows = self.savedRows()
+        rows[0][3] = "ű" * 2501
+        self.assertDescriptionRejected(rows, "Line 2: description is longer than 5,000 bytes")
+
+    def test_description_with_angle_brackets(self):
+        rows = self.savedRows()
+        rows[0][3] = "a <b>"
+        self.assertDescriptionRejected(rows, "description must not contain '<' or '>'")
+
+    def test_excel_error_instead_of_a_description(self):
+        rows = self.savedRows()
+        rows[3][3] = "#NAME?"     # what Excel makes of "- 00:00 Intro ..."
+        # The descriptions above it span 2 + 3 + 1 lines, so the row starts on line 8.
+        self.assertDescriptionRejected(rows, "Line 8: description is '#NAME?', an error of the spreadsheet program")
+
+    def test_excel_error_instead_of_a_title(self):
+        rows = self.savedRows()
+        rows[0][0] = "#name?"
+        self.assertDescriptionRejected(rows, "Line 2: title is '#name?'")
+        rows = self.savedRows()
+        rows.append(["Err:508", NEW_VIDEO, "", ""])
+        self.assertDescriptionRejected(rows, "title is 'Err:508'")
+
+    def test_excel_error_value_that_is_the_real_title_is_kept(self):
+        self.api.videoSnippets[self.videoIds[0]]["title"] = "#N/A"
+        self.assertTrue(self.load(self.savedRows()))
+        self.assertEqual(self.api.calls, [])
+
+    def test_description_of_an_unavailable_video(self):
+        self.api.addPlaylist("PL", self.videoIds + ["gone0000001"])
+        rows = self.savedRows()
+        self.assertEqual(rows[-1][3], "")
+        rows[-1][3] = "Text"
+        self.assertDescriptionRejected(rows, "the video is deleted or not available")
 
 
 if __name__ == "__main__":

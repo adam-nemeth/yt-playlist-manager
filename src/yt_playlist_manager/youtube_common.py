@@ -79,8 +79,19 @@ API_RETRIES = 5
 # (https://developers.google.com/youtube/v3/determine_quota_cost).
 READ_COST = 1          # one list request (up to 50 results)
 WRITE_COST = 50        # one insert, update or delete
-RENAME_COST = READ_COST + WRITE_COST   # renaming reads the video first, then updates it
+# Changing a video's title and/or description reads the video first, then updates it.
+VIDEO_UPDATE_COST = READ_COST + WRITE_COST
 DAILY_QUOTA = 10000    # the default daily quota of a Google Cloud project
+
+# YouTube rejects titles longer than 100 characters, descriptions longer than 5,000 bytes
+# (in UTF-8, so accented letters and emoji count more than once), and both if they contain '<' or '>'.
+MAX_TITLE_LENGTH = 100
+MAX_DESCRIPTION_BYTES = 5000
+FORBIDDEN_CHARS = "<>"
+
+# The video fields replace can change.
+TITLE = "title"
+DESCRIPTION = "description"
 
 # Quota units of the requests sent in this run, and of the changes a dry run only printed.
 quotaUsed = 0
@@ -98,6 +109,41 @@ def planChanges(count, cost=WRITE_COST):
     # Counts the quota of changes a dry run printed but did not send.
     global quotaPlanned
     quotaPlanned += count * cost
+
+
+class InvalidChangesError(Exception):
+    # Changes YouTube would reject, found before anything was sent: nothing was changed.
+    def __init__(self, errors):
+        Exception.__init__(self, "\n".join(errors))
+        self.errors = errors
+
+
+def titleError(title):
+    # Returns the problem with a title, or None if YouTube accepts it.
+    if not title.strip():
+        return "title is empty"
+    if len(title) > MAX_TITLE_LENGTH:
+        return "title is longer than " + str(MAX_TITLE_LENGTH) + " characters"
+    if any(c in title for c in FORBIDDEN_CHARS):
+        return "title must not contain '<' or '>'"
+    return None
+
+
+def descriptionError(description):
+    # Returns the problem with a description, or None if YouTube accepts it.
+    if len(description.encode("utf-8")) > MAX_DESCRIPTION_BYTES:
+        return ("description is longer than " + "{:,}".format(MAX_DESCRIPTION_BYTES) + " bytes (about "
+                + "{:,}".format(MAX_DESCRIPTION_BYTES) + " characters; accented letters and emoji count as 2-4)")
+    if any(c in description for c in FORBIDDEN_CHARS):
+        return "description must not contain '<' or '>'"
+    return None
+
+
+def normalizeDescription(description):
+    # The form a description is compared and sent in. Excel and Windows write line breaks as
+    # \r\n, and spaces or empty lines at the ends are easily added by hand; without this, they
+    # would count as a change, and the same description would be sent again on every run.
+    return description.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 # A playlist ID, or a link that contains one (".../playlist?list=PL...", "watch?v=...&list=PL...").
@@ -316,10 +362,11 @@ def insertVideoToPlaylist(playlistId, videoId):
     return parsePlaylistItemResponse({"items": [response]})[0]
 
 
-def loadVideoTitles(videoIds):
-    # Returns {videoId: title} for the videos that exist and are visible to the user.
-    titles = {}
-    videoIds = list(videoIds)
+def loadVideoSnippets(videoIds):
+    # Returns {videoId: snippet} (title, description, ...) for the videos that exist and are
+    # visible to the user. One request per 50 videos.
+    snippets = {}
+    videoIds = list(dict.fromkeys(videoId for videoId in videoIds if videoId))
     for start in range(0, len(videoIds), 50):
         response = execute(youtube.videos().list(
             part="snippet",
@@ -327,8 +374,13 @@ def loadVideoTitles(videoIds):
             maxResults=50
         ), READ_COST)
         for item in response.get("items", []):
-            titles[item["id"]] = item["snippet"]["title"]
-    return titles
+            snippets[item["id"]] = item["snippet"]
+    return snippets
+
+
+def loadVideoTitles(videoIds):
+    # Returns {videoId: title} for the videos that exist and are visible to the user.
+    return dict((videoId, snippet["title"]) for videoId, snippet in loadVideoSnippets(videoIds).items())
 
 
 def setItemPositionInPlaylist(item, newPosition):
@@ -346,8 +398,17 @@ def setItemPositionInPlaylist(item, newPosition):
 
 
 def modifyVideoTitle(videoId, newTitle):
-    print("Renaming " + str(videoId) + " to '" + str(newTitle) + "'")
+    modifyVideo(videoId, title=newTitle)
 
+
+def modifyVideo(videoId, title=None, description=None):
+    # Changes the title and/or the description of a video in one update (None: keep it).
+    if title is not None:
+        print("Renaming " + str(videoId) + " to '" + str(title) + "'")
+    if description is not None:
+        print("Changing the description of " + str(videoId))
+
+    # The snippet is read right before the update, so the fields that are kept are up to date.
     response = execute(youtube.videos().list(
         part="snippet",
         id=videoId
@@ -357,17 +418,18 @@ def modifyVideoTitle(videoId, newTitle):
         raise ValueError("Video not found (deleted, private or not accessible): " + str(videoId))
 
     oldSnippet = response["items"][0]["snippet"]
-    categoryId = oldSnippet["categoryId"]
 
     # videos.update with part="snippet" replaces the whole snippet, so the writable
     # fields (description, tags, ...) must be sent back, otherwise they get cleared.
     snippet = dict(
-        title=newTitle,
-        categoryId=categoryId
+        title=oldSnippet["title"] if title is None else title,
+        categoryId=oldSnippet["categoryId"]
     )
     for key in ("description", "tags", "defaultLanguage", "defaultAudioLanguage"):
         if key in oldSnippet:
             snippet[key] = oldSnippet[key]
+    if description is not None:
+        snippet["description"] = description
 
     execute(youtube.videos().update(
         part="snippet",
@@ -461,31 +523,105 @@ def reorderPlaylist(items, orderedItems, dryRun=False):
 
 
 def replaceInTitle(playlistId, fromStr, toStr, dryRun=False):
-    # Returns the titles of the videos that could not be renamed
-    # (typically videos of other channels in the playlist).
+    return replaceText(playlistId, fromStr, toStr, field=TITLE, dryRun=dryRun)
+
+
+def matchContext(text, fromStr, width=30):
+    # A one-line piece of the text around the first place fromStr appears, for the dry run.
+    index = text.find(fromStr)
+    start = max(0, index - width)
+    end = min(len(text), index + len(fromStr) + width)
+    piece = text[start:end].replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return ("..." if start > 0 else "") + piece + ("..." if end < len(text) else "")
+
+
+def planReplace(items, fromStr, toStr, field):
+    # Works out the new title or description of every video of the playlist items that contains
+    # fromStr. Returns a list of (item, old text, new text), one per video. Raises
+    # InvalidChangesError, before anything is changed, if YouTube would reject any new text.
+    if field == DESCRIPTION:
+        snippets = loadVideoSnippets(item["resourceId"].get("videoId", "") for item in items)
+    changes = []
+    errors = []
+    seenVideoIds = set()
+    for item in sorted(items, key=lambda x: x["position"]):
+        videoId = item["resourceId"].get("videoId", "")
+        if videoId in seenVideoIds:
+            continue   # the same video twice in the playlist: change it once
+        seenVideoIds.add(videoId)
+        if field == DESCRIPTION:
+            if videoId not in snippets:
+                continue   # deleted, or a private video of another channel: it cannot be changed
+            old = snippets[videoId].get("description", "")
+        else:
+            old = item["title"]
+        if fromStr not in old:
+            continue
+        if field == DESCRIPTION:
+            new = normalizeDescription(old.replace(fromStr, toStr))
+            if new == normalizeDescription(old):
+                continue
+            problem = descriptionError(new)
+        else:
+            # YouTube trims titles, so the title is sent the way YouTube will keep it.
+            new = old.replace(fromStr, toStr).strip()
+            if new == old:
+                continue
+            problem = titleError(new)
+        if problem:
+            errors.append("'" + str(item["title"]) + "': the new " + problem)
+            continue
+        changes.append((item, old, new))
+    if errors:
+        raise InvalidChangesError(errors)
+    return changes
+
+
+def replaceText(playlistId, fromStr, toStr, field=TITLE, dryRun=False):
+    # Find and replace in the titles or the descriptions (field) of a playlist's videos: every
+    # place fromStr appears is replaced, the rest stays. Returns the titles of the videos that
+    # could not be changed (typically videos of other channels in the playlist).
     if not fromStr:
         # "abc".replace("", "x") gives "xaxbxcx", which would mangle every title.
         raise ValueError("The text to replace must not be empty")
 
+    if fromStr in toStr:
+        # Not idempotent: a second run (e.g. after the quota ran out halfway) would replace the
+        # text again in the videos already changed, e.g. "2025" -> "2025/2026" -> "2025/2026/2026".
+        print("WARNING: the new text contains the text to replace, so running this command again would"
+              " change the videos already changed once more (after two runs, '" + fromStr + "' becomes '"
+              + toStr.replace(fromStr, toStr) + "'). If a run stops halfway, do not simply run it again:"
+              " change the rest by hand or with a CSV file.")
+
     items = loadItemsInPlayList(playlistId)
+    changes = planReplace(items, fromStr, toStr, field)
+    if not changes:
+        print("No " + field + " contains '" + fromStr + "'.")
+
     failures = []
-    for item in items:
-        newTitle = item["title"].replace(fromStr, toStr)
-        # Only update the videos whose title actually changes.
-        if newTitle == item["title"]:
-            continue
+    for item, old, new in changes:
+        title = str(item["title"])
         if dryRun:
-            print("[dry-run] Would rename '" + str(item["title"]) + "' to '" + newTitle + "'")
-            planChanges(1, RENAME_COST)
+            if field == DESCRIPTION:
+                piece = matchContext(old, fromStr)
+                print("[dry-run] Would change the description of '" + title + "' in " + str(old.count(fromStr))
+                      + " place(s): '" + piece + "' -> '" + piece.replace(fromStr, toStr) + "'")
+            else:
+                print("[dry-run] Would rename '" + title + "' to '" + new + "'")
+            planChanges(1, VIDEO_UPDATE_COST)
             continue
         try:
-            modifyVideoTitle(item["resourceId"]["videoId"], newTitle)
+            if field == DESCRIPTION:
+                modifyVideo(item["resourceId"]["videoId"], description=new)
+            else:
+                modifyVideo(item["resourceId"]["videoId"], title=new)
         except Exception as e:
             if isQuotaError(e):
                 raise
             # Skip this video and go on with the others.
-            print("ERROR renaming '" + str(item["title"]) + "': " + str(e))
-            failures.append(str(item["title"]))
+            print("ERROR " + ("changing the description of" if field == DESCRIPTION else "renaming")
+                  + " '" + title + "': " + str(e))
+            failures.append(title)
     return failures
 
 

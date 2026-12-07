@@ -4,8 +4,8 @@
 [![Tests](https://github.com/adam-nemeth/yt-playlist-manager/actions/workflows/tests.yml/badge.svg)](https://github.com/adam-nemeth/yt-playlist-manager/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/adam-nemeth/yt-playlist-manager/blob/main/LICENSE)
 
-**Sort YouTube playlists alphabetically, merge or sync many playlists into one, bulk-rename
-video titles, and edit a whole playlist in Excel, from the command line.**
+**Sort YouTube playlists alphabetically, merge or sync many playlists into one, bulk-edit
+video titles and descriptions, and edit a whole playlist in Excel, from the command line.**
 
 YouTube can't sort a playlist by title: YouTube Studio only offers date added, date
 published, popularity, or dragging videos one by one. That is painful once a playlist has
@@ -16,7 +16,7 @@ playlist chores that YouTube Studio makes slow.
 example travel videos in the order of the trip, or videos that need consistent titles.
 
 **What it is not:** it does not download videos, and it only changes playlists you own.
-Renaming only works for videos you uploaded. It uses the official
+Renaming and editing descriptions only work for videos you uploaded. It uses the official
 [YouTube Data API v3](https://developers.google.com/youtube/v3) with your own Google
 credentials, and nothing is sent anywhere else.
 
@@ -28,16 +28,16 @@ credentials, and nothing is sent anywhere else.
 | `merge` | **Merge several playlists into one:** add the videos of the source playlists that are missing from the target, then sort it. Nothing is removed. |
 | `sync` | **Keep a playlist in sync with several others:** like `merge`, but the target ends up with *exactly* the videos of the sources, each once. Videos in none of the sources are removed from the target. |
 | `youtube-to-csv` | **Export a YouTube playlist to CSV** (Excel, LibreOffice, Google Sheets), one row per video, in playlist order. |
-| `csv-to-youtube` | **Edit a playlist in a spreadsheet:** reorder rows, rename titles or add videos, and apply it all back to YouTube at once. |
-| `replace` | **Bulk-rename video titles:** find and replace a piece of text in the titles of a playlist's videos. Only the matching text changes, the rest of each title stays. |
+| `csv-to-youtube` | **Edit a playlist in a spreadsheet:** reorder rows, rename titles, edit descriptions or add videos, and apply it all back to YouTube at once. |
+| `replace` | **Bulk-edit video titles or descriptions:** find and replace a piece of text in the titles (or descriptions) of a playlist's videos. Only the matching text changes, the rest stays. |
 | `clean` | **Remove "Deleted video" and "Private video" entries** from a playlist. |
 | `list` | List your playlists with their IDs and video counts. |
 
 - **IDs or links.** Wherever a playlist is expected, paste its ID or its YouTube link.
 - **Dry run.** `--dry-run` prints exactly what would change, and how much of the daily API quota the real run needs, without changing anything.
 - **Saves your API quota.** Moves are planned first. Each video is moved at most once, and videos already in place are not touched. Every run ends with the quota it used.
-- **Safe to run again.** Temporary YouTube errors are retried automatically. If a run still stops halfway (quota used up, network down), run the same command again and it carries on.
-- **Checks before it changes anything.** `csv-to-youtube` checks the whole file first.
+- **Safe to run again.** Temporary YouTube errors are retried automatically. If a run still stops halfway (quota used up, network down), run the same command again and it carries on. The one exception is a `replace` whose new text contains the old text; it warns you (see [`replace`](#replace-bulk-edit-video-titles-or-descriptions)).
+- **Checks before it changes anything.** `csv-to-youtube` checks the whole file first, and `replace` checks every new title or description first.
 - **Natural sort order.** Sorting ignores case, puts accented letters next to their base letter (`a, á, b`), and compares numbers by value.
 
 ## Example
@@ -273,6 +273,7 @@ Options (the same for both):
 2. Open the CSV in Excel, LibreOffice or a text editor and edit it:
    - **Reorder:** move rows up or down. The order of the rows becomes the order of the playlist.
    - **Rename:** change the `title`. This only works for videos you uploaded.
+   - **Edit a description:** export with `--descriptions` (see [Descriptions](#descriptions-in-the-csv)), then change the `description`.
    - **Add a video:** insert a row where the video should go. Put the video ID or any YouTube link
      (`https://www.youtube.com/watch?v=…`, `https://youtu.be/…`, `/shorts/…`) in `videoId` and leave `playlistItemId` empty.
      The title can stay empty.
@@ -300,6 +301,34 @@ Day 1 - Rome,aBcDeFgHiJk,UExhYmNkZWYxMjM0NTY3ODkwLjU2Qjg5RTIzNDU
 ,https://youtu.be/xYz123AbC_d,
 ```
 
+#### Descriptions in the CSV
+
+To edit video descriptions as well, export with `--descriptions`:
+
+```bash
+yt-playlist-manager youtube-to-csv PLxxxx... my-playlist.csv --descriptions
+```
+
+This adds a `description` column. A description with several lines stays in one cell
+(in Excel, *Alt+Enter* starts a new line within a cell). `csv-to-youtube` then changes every
+description you edited, in the same update as a new title of the same video. It also works
+for a new video's row.
+
+- **No `description` column:** descriptions are not touched, as before.
+- **An empty cell keeps the description as it is.** So a description can't be cleared
+  through the CSV, but a column emptied by mistake does no harm.
+- Line endings and spaces at the start or end don't count as a change.
+- A description can be at most 5,000 bytes (about 5,000 characters; accented letters count
+  as 2 bytes, emoji as 4) and can't contain `<` or `>`.
+
+> **Excel warning:** when Excel opens a CSV file, it treats a cell that starts with `=`,
+> `+`, `-` or `@` as a formula. A description that starts with a list (`- 00:00 Intro`) or
+> a mention (`@channel`) then shows as `#NAME?`, and the real text is no longer in the
+> file. `csv-to-youtube` refuses a file with such error values (`#NAME?`, `#VALUE!` and
+> the like) instead of sending them to YouTube. To edit such descriptions in Excel, open
+> the file with **Data → From Text/CSV** and set the `description` and `title` columns to
+> *Text*. You can also use LibreOffice or a text editor.
+
 #### The separator (`--delimiter`)
 
 `youtube-to-csv` separates the cells with **the separator Excel uses on your computer**, so
@@ -326,14 +355,17 @@ message.
 
 Before changing anything, `csv-to-youtube` refuses the file if a row belongs to another
 playlist or appears twice, a video of the playlist is missing from the file, a new video
-does not exist or is already in the playlist, or a title is longer than 100 characters or
-contains `<` or `>`.
+does not exist or is already in the playlist, a title is longer than 100 characters or
+contains `<` or `>`, a description would be rejected by YouTube, or a changed title or
+description is a spreadsheet error value such as `#NAME?`. The error names the line in
+the file where the row starts.
 
-### `replace`: bulk-rename video titles
+### `replace`: bulk-edit video titles or descriptions
 
 ```bash
 yt-playlist-manager replace PLxxxx... "2025" "2026" --dry-run
 yt-playlist-manager replace PLxxxx... " (draft)" ""
+yt-playlist-manager replace PLxxxx... "old-shop.example" "new-shop.example" --field description --dry-run
 ```
 
 This is find and replace, not a new title: every place the text appears in a title is
@@ -341,8 +373,22 @@ replaced, and the rest of the title stays. For example, with the second command
 `Day 1 - Rome (draft)` becomes `Day 1 - Rome`. Titles that don't contain the text are not
 touched.
 
-This changes the **video** titles, not the playlist entries, so only videos you uploaded
-can be renamed. Videos from other channels are skipped and listed at the end.
+With `--field description`, the same happens in the video **descriptions** instead, for
+example to update a link in every video of a playlist. The title stays as it is. The dry
+run shows each description that would change, with the text around the first match.
+
+Every new title or description is checked before anything changes. If YouTube would reject
+one (a title over 100 characters, an empty title, a description over 5,000 bytes, or `<` or
+`>` anywhere), the command lists them and stops with exit code 1, without changing anything.
+5,000 bytes are about 5,000 characters; accented letters count as 2 bytes, and emoji as 4.
+
+This changes the **videos**, not the playlist entries, so only videos you uploaded can be
+changed. Videos from other channels are skipped and listed at the end.
+
+> **Warning:** if the new text contains the old text, for example `"2025"` → `"2025/2026"`,
+> each run replaces it again: a second run makes `2025/2026/2026`. The command warns you
+> when this is the case. If such a run stops halfway (for example, the quota is used up),
+> don't just run it again. Finish the rest by hand, or with a CSV file.
 
 ### `clean`: remove deleted and private videos
 
@@ -369,7 +415,7 @@ playlist; the video itself is not touched.
 | Code | Meaning |
 | --- | --- |
 | `0` | Done. |
-| `1` | Invalid arguments or invalid CSV file. Nothing was changed. |
+| `1` | Invalid arguments, an invalid CSV file, or a `replace` whose result YouTube would reject. Nothing was changed. |
 | `2` | Some videos could not be changed (listed in the output). Everything else is done. |
 | `3` | YouTube API error (for example, the daily quota is used up). Run the same command again later to continue. |
 
@@ -391,7 +437,8 @@ resets at midnight Pacific Time. Approximate cost per operation:
 | --- | --- |
 | Reading a playlist (per 50 videos) | 1 |
 | Moving, adding or removing one video | 50 |
-| Renaming one video | 51 |
+| Renaming one video or changing its description (both at once also count once) | 51 |
+| Reading the descriptions (per 50 videos; `replace --field description`, CSV with descriptions) | 1 |
 
 So about **200 changes fit into one day**. Sorting a playlist that is already almost in
 order is cheap, because only the videos that are out of place are moved.
@@ -419,7 +466,8 @@ up to 5 times with a growing wait. A used-up daily quota is not retried.
 | `quotaExceeded` | The daily quota is used up. Run the same command again after midnight Pacific Time. |
 | `manualSortRequired` | Set the playlist's ordering to **Manual** in YouTube Studio. |
 | `invalid_grant` / sign-in no longer valid | Delete `youtube-token.json` in the credentials folder and run again to sign in. |
-| Renaming fails with `403 forbidden` | You can only rename videos you uploaded. |
+| Renaming fails with `403 forbidden` | You can only rename videos you uploaded, or change their descriptions. |
+| `description is '#NAME?', an error of the spreadsheet program` | Excel read a cell that starts with `-`, `+`, `=` or `@` as a formula. See the [Excel warning](#descriptions-in-the-csv). |
 | Garbled accented letters in Excel | Use **Save As → CSV UTF-8**, not plain CSV. |
 | The whole row is in one Excel column | Excel expects another separator. Export again with `--delimiter semicolon` (or `comma`). |
 
