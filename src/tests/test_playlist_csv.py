@@ -443,7 +443,7 @@ class CsvDescriptionTest(CsvTestCase):
         CsvTestCase.setUp(self)
         self.descriptions = ["Első sor\nMásodik sor; with, separators", 'Says "hi"\n\nhttps://example.com',
                              "", "- 00:00 Intro\n- 01:00 Rome"]
-        for videoId, description in zip(self.videoIds, self.descriptions):
+        for videoId, description in zip(self.videoIds, self.descriptions, strict=True):
             self.api.videoSnippets[videoId]["description"] = description
 
     def savedRows(self):
