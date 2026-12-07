@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "yt-playlist-manager"
 dynamic = ["version"]
-description = "Sort YouTube playlists alphabetically, sync many playlists into one, bulk-edit video titles and descriptions and edit playlists in Excel, from the command line."
+description = "Sort YouTube playlists alphabetically, sync many playlists into one, bulk-edit video titles and descriptions, retitle playlists and edit playlists in Excel, from the command line."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

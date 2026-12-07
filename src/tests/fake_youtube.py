@@ -5,7 +5,8 @@
 #   - playlistItems.list returns pages of at most maxResults items with nextPageToken
 #   - playlistItems.update with a new position moves the item and shifts the others
 #   - playlistItems.insert appends to the end of the playlist
-#   - videos.update with part="snippet" REPLACES the whole snippet (fields not sent are cleared)
+#   - videos.update and playlists.update with part="snippet" REPLACE the whole snippet (fields
+#     not sent are cleared)
 # Every write call is recorded in .calls, so tests can count API usage.
 
 import copy
@@ -36,12 +37,14 @@ class FakeApiError(Exception):
 class FakeYouTube(object):
     def __init__(self):
         self.videoSnippets = {}   # videoId -> snippet dict
-        self.playlists = {}       # playlistId -> list of [playlistItemId, videoId]
-        self.calls = []           # ("insert" | "update" | "delete" | "videoUpdate", details)
+        self.playlistEntries = {}  # playlistId -> list of [playlistItemId, videoId]
+        self.playlistSnippets = {}  # playlistId -> snippet (title, description, ...) of the playlist
+        self.calls = []           # ("insert" | "update" | "delete" | "videoUpdate" | "playlistUpdate", details)
         self.nextItemNumber = 1
         self.failInsertFor = set()   # videoIds whose insert should fail
         self.failRenameFor = set()   # videoIds whose rename should fail
         self.failDeleteFor = set()   # playlistItemIds whose delete should fail
+        self.failPlaylistUpdateFor = set()   # playlistIds whose update should fail (e.g. not yours)
         self.writesLeft = None       # a number: write calls allowed before quotaExceeded
 
     def _useQuota(self):
@@ -59,16 +62,19 @@ class FakeYouTube(object):
             snippet["tags"] = tags
         self.videoSnippets[videoId] = snippet
 
-    def addPlaylist(self, playlistId, videoIds):
-        self.playlists[playlistId] = []
+    def addPlaylist(self, playlistId, videoIds, title=None, description=""):
+        self.playlistSnippets[playlistId] = {"title": playlistId if title is None else title,
+                                             "description": description, "channelId": "UCfake",
+                                             "publishedAt": "2020-01-01T00:00:00Z"}
+        self.playlistEntries[playlistId] = []
         for videoId in videoIds:
             self._appendItem(playlistId, videoId)
 
     def videoIdsIn(self, playlistId):
-        return [videoId for (itemId, videoId) in self.playlists[playlistId]]
+        return [videoId for (itemId, videoId) in self.playlistEntries[playlistId]]
 
     def itemIdsIn(self, playlistId):
-        return [itemId for (itemId, videoId) in self.playlists[playlistId]]
+        return [itemId for (itemId, videoId) in self.playlistEntries[playlistId]]
 
     def countCalls(self, kind):
         return sum(1 for (k, d) in self.calls if k == kind)
@@ -76,11 +82,11 @@ class FakeYouTube(object):
     def _appendItem(self, playlistId, videoId):
         itemId = "ITEM%04d" % self.nextItemNumber
         self.nextItemNumber += 1
-        self.playlists[playlistId].append([itemId, videoId])
+        self.playlistEntries[playlistId].append([itemId, videoId])
         return itemId
 
     def _itemResource(self, playlistId, position):
-        itemId, videoId = self.playlists[playlistId][position]
+        itemId, videoId = self.playlistEntries[playlistId][position]
         title = self.videoSnippets[videoId]["title"] if videoId in self.videoSnippets else "Deleted video"
         return {"id": itemId,
                 "snippet": {"title": title, "position": position, "playlistId": playlistId,
@@ -94,6 +100,40 @@ class FakeYouTube(object):
     def videos(self):
         return _Videos(self)
 
+    def playlists(self):
+        return _Playlists(self)
+
+
+class _Playlists(object):
+    # Like the real API: playlists.update with part="snippet" REPLACES the whole snippet (fields
+    # not sent are cleared), and the title is required.
+    def __init__(self, api):
+        self.api = api
+
+    def list(self, part, id=None, mine=None, maxResults=5, pageToken=None):
+        def action():
+            ids = id.split(",") if id else list(self.api.playlistSnippets)
+            return {"items": [{"id": playlistId, "snippet": copy.deepcopy(self.api.playlistSnippets[playlistId]),
+                               "contentDetails": {"itemCount": len(self.api.playlistEntries[playlistId])}}
+                              for playlistId in ids if playlistId in self.api.playlistSnippets]}
+        return FakeRequest(action)
+
+    def update(self, part, body):
+        def action():
+            self.api._useQuota()
+            playlistId = body["id"]
+            if playlistId in self.api.failPlaylistUpdateFor:
+                raise FakeApiError("forbidden: " + playlistId)
+            if not body["snippet"].get("title"):
+                raise FakeApiError("playlistTitleRequired")
+            old = self.api.playlistSnippets[playlistId]
+            new = dict((k, old[k]) for k in ("channelId", "publishedAt") if k in old)
+            new.update(copy.deepcopy(body["snippet"]))
+            self.api.playlistSnippets[playlistId] = new
+            self.api.calls.append(("playlistUpdate", (playlistId, new["title"])))
+            return {"id": playlistId, "snippet": new}
+        return FakeRequest(action)
+
 
 class _PlaylistItems(object):
     def __init__(self, api):
@@ -101,10 +141,10 @@ class _PlaylistItems(object):
 
     def list(self, part, playlistId, maxResults=5, pageToken=None):
         def action():
-            if playlistId not in self.api.playlists:
+            if playlistId not in self.api.playlistEntries:
                 raise FakeApiError("playlistNotFound: " + playlistId)
             start = int(pageToken) if pageToken else 0
-            items = self.api.playlists[playlistId]
+            items = self.api.playlistEntries[playlistId]
             response = {"items": [self.api._itemResource(playlistId, p)
                                   for p in range(start, min(start + maxResults, len(items)))]}
             if start + maxResults < len(items):
@@ -122,7 +162,7 @@ class _PlaylistItems(object):
                 raise FakeApiError("videoNotFound: " + videoId)
             self.api.calls.append(("insert", (playlistId, videoId)))
             self.api._appendItem(playlistId, videoId)
-            return self.api._itemResource(playlistId, len(self.api.playlists[playlistId]) - 1)
+            return self.api._itemResource(playlistId, len(self.api.playlistEntries[playlistId]) - 1)
         return FakeRequest(action)
 
     def update(self, part, body):
@@ -130,7 +170,7 @@ class _PlaylistItems(object):
             self.api._useQuota()
             snippet = body["snippet"]
             playlistId = snippet["playlistId"]
-            items = self.api.playlists[playlistId]
+            items = self.api.playlistEntries[playlistId]
             current = [i for i, (itemId, v) in enumerate(items) if itemId == body["id"]][0]
             entry = items.pop(current)
             items.insert(snippet["position"], entry)
@@ -143,7 +183,7 @@ class _PlaylistItems(object):
             self.api._useQuota()
             if id in self.api.failDeleteFor:
                 raise FakeApiError("forbidden: " + id)
-            for items in self.api.playlists.values():
+            for items in self.api.playlistEntries.values():
                 for entry in items:
                     if entry[0] == id:
                         items.remove(entry)

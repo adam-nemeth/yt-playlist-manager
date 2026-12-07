@@ -21,7 +21,8 @@ from yt_playlist_manager import youtube_common
 from yt_playlist_manager.youtube_common import (getSortKeyOfVideo, planReorder, reorderPlaylist, sortPlaylist,
                             syncToTargetPlaylist, modifyVideoTitle, replaceInTitle,
                             loadItemsInPlayList, modifyVideo, replaceText, descriptionError,
-                            normalizeDescription, InvalidChangesError, DESCRIPTION)
+                            normalizeDescription, InvalidChangesError, DESCRIPTION, editPlaylist,
+                            checkPlaylistChanges, PlaylistNotFoundError)
 
 
 def sortedTitles(titles):
@@ -377,6 +378,81 @@ class DescriptionTest(FakeYouTubeTestCase):
         self.api.addPlaylist("PL", [a])
         replaceText("PL", "Text", "Text  \n", field=DESCRIPTION)
         self.assertEqual(self.api.calls, [])
+
+
+class EditPlaylistTest(FakeYouTubeTestCase):
+
+    def setUp(self):
+        FakeYouTubeTestCase.setUp(self)
+        self.api.addPlaylist("PL", [], title="Italy", description="Our trip\nin 2025")
+        self.api.playlistSnippets["PL"]["defaultLanguage"] = "hu"
+
+    def snippet(self):
+        return self.api.playlistSnippets["PL"]
+
+    def test_new_title_keeps_description_and_language(self):
+        self.assertTrue(editPlaylist("PL", title="Italy 2025"))
+        self.assertEqual(self.snippet()["title"], "Italy 2025")
+        self.assertEqual(self.snippet()["description"], "Our trip\nin 2025")
+        self.assertEqual(self.snippet()["defaultLanguage"], "hu")
+        self.assertEqual(self.api.countCalls("playlistUpdate"), 1)
+        self.assertEqual(youtube_common.quotaUsed, 51)
+
+    def test_new_description_keeps_title(self):
+        self.assertTrue(editPlaylist("PL", description="New text"))
+        self.assertEqual((self.snippet()["title"], self.snippet()["description"]), ("Italy", "New text"))
+
+    def test_title_and_description_are_one_update(self):
+        self.assertTrue(editPlaylist("PL", title="New", description="New text"))
+        self.assertEqual((self.snippet()["title"], self.snippet()["description"]), ("New", "New text"))
+        self.assertEqual(self.api.countCalls("playlistUpdate"), 1)
+
+    def test_empty_description_clears_it(self):
+        self.assertTrue(editPlaylist("PL", description=""))
+        self.assertEqual(self.snippet()["description"], "")
+        self.assertIn("Clearing the playlist description", self.output.getvalue())
+
+    def test_same_title_and_description_send_nothing(self):
+        self.assertTrue(editPlaylist("PL", title="Italy", description="Our trip\nin 2025"))
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("nothing to change", self.output.getvalue())
+
+    def test_dry_run_shows_the_change_and_sends_nothing(self):
+        self.assertTrue(editPlaylist("PL", title="Italy 2025", description="Line 1\nLine 2", dryRun=True))
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(youtube_common.quotaPlanned, 50)
+        output = self.output.getvalue()
+        self.assertIn("[dry-run] Would rename the playlist to 'Italy 2025'", output)
+        self.assertIn("[dry-run] Would change the playlist description to:\n  | Line 1\n  | Line 2", output)
+
+    def test_playlist_that_is_not_found(self):
+        with self.assertRaises(PlaylistNotFoundError):
+            editPlaylist("PLnone", title="x")
+
+    def test_playlist_of_another_channel_is_reported(self):
+        self.api.failPlaylistUpdateFor.add("PL")
+        self.assertFalse(editPlaylist("PL", title="Mine now"))
+        self.assertEqual(self.snippet()["title"], "Italy")
+        self.assertIn("ERROR changing playlist PL", self.output.getvalue())
+
+    def test_quota_error_is_raised(self):
+        self.api.writesLeft = 0
+        with self.assertRaises(Exception) as raised:
+            editPlaylist("PL", title="New")
+        self.assertIn("quotaExceeded", str(raised.exception))
+
+    def test_check_playlist_changes(self):
+        self.assertEqual(checkPlaylistChanges("  Title ", " a\r\nb \r\n"), ("Title", "a\nb"))
+        self.assertEqual(checkPlaylistChanges(None, None), (None, None))
+        self.assertEqual(checkPlaylistChanges("x" * 150, ""), ("x" * 150, ""))
+        for title, description, expected in [("x" * 151, None, "title is longer than 150 characters"),
+                                             (" ", None, "title is empty"),
+                                             ("a <b>", None, "title must not contain '<' or '>'"),
+                                             (None, "é" * 2501, "description is longer than 5,000 bytes"),
+                                             (None, "<b>", "description must not contain")]:
+            with self.assertRaises(InvalidChangesError, msg=expected) as raised:
+                checkPlaylistChanges(title, description)
+            self.assertIn(expected, raised.exception.errors[0])
 
 
 def utcNow():

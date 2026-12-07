@@ -5,6 +5,10 @@ release ever made and never resets (see [Versioning](README.md#versioning)).
 
 ## Unreleased
 
+- New `edit-playlist` command: changes the title and/or the description of a playlist, in
+  one update (51 quota units). A description of several lines can come from a UTF-8 text
+  file (`--description-file`), and `--description ""` clears it. The new values are checked
+  (titles at most 150 characters) before signing in.
 - Video descriptions can be edited:
   - `replace --field description` finds and replaces text in the descriptions of a
     playlist's videos, for example to update a link in all of them. The dry run shows the

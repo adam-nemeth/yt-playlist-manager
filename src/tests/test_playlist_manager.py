@@ -375,6 +375,55 @@ class PlaylistManagerTest(FakeYouTubeTestCase):
         self.assertIn("--field {title,description}", subparsers["replace"].format_help())
         self.assertIn("--descriptions", subparsers["youtube-to-csv"].format_help())
 
+    def test_edit_playlist(self):
+        self.api.addPlaylist("PL", [], title="Old", description="Old text")
+        descriptionFile = os.path.join(self.folder, "leírás.txt")
+        with open(descriptionFile, "w", encoding="utf-8-sig", newline="") as f:
+            f.write("Első sor\r\nMásodik sor\r\n")
+        self.assertEqual(self.runCommand("edit-playlist", "PL", "--title", "Új cím",
+                                         "--description-file", descriptionFile, "--dry-run"), 0)
+        self.assertEqual(self.api.calls, [])
+        self.assertIn("(1 to read, 50 for the changes)", self.output.getvalue())
+        self.assertEqual(self.runCommand("edit-playlist", "PL", "--title", "Új cím",
+                                         "--description-file", descriptionFile), 0)
+        snippet = self.api.playlistSnippets["PL"]
+        self.assertEqual((snippet["title"], snippet["description"]), ("Új cím", "Első sor\nMásodik sor"))
+
+    def test_edit_playlist_description_from_the_command_line(self):
+        self.api.addPlaylist("PL", [], title="Title", description="Old text")
+        self.assertEqual(self.runCommand("edit-playlist", "PL", "--description", "New text"), 0)
+        self.assertEqual(self.api.playlistSnippets["PL"]["description"], "New text")
+        self.assertEqual(self.runCommand("edit-playlist", "PL", "--description", ""), 0)
+        self.assertEqual(self.api.playlistSnippets["PL"]["description"], "")
+        self.assertEqual(self.api.playlistSnippets["PL"]["title"], "Title")
+
+    def test_edit_playlist_mistakes_fail_before_signing_in(self):
+        self.api.addPlaylist("PL", [])
+        self.assertEqual(self.runCommand("edit-playlist", "PL"), 1)
+        self.assertIn("give the new title", self.output.getvalue())
+        self.assertEqual(self.runCommand("edit-playlist", "PL", "--title", "x" * 151), 1)
+        self.assertIn("title is longer than 150 characters", self.output.getvalue())
+        self.assertEqual(self.runCommand("edit-playlist", "PL", "--description-file",
+                                         os.path.join(self.folder, "none.txt")), 1)
+        notUtf8 = os.path.join(self.folder, "ansi.txt")
+        with open(notUtf8, "w", encoding="cp1250") as f:
+            f.write("Őrült ű")
+        self.assertEqual(self.runCommand("edit-playlist", "PL", "--description-file", notUtf8), 1)
+        self.assertIn("not UTF-8", self.output.getvalue())
+        with mock.patch("sys.stderr"):
+            self.assertEqual(self.runCommand("edit-playlist", "PL", "--description", "a",
+                                             "--description-file", notUtf8), 2)
+        self.authenticate.assert_not_called()
+        self.assertEqual(self.api.calls, [])
+
+    def test_edit_playlist_not_found_or_not_yours(self):
+        self.api.addPlaylist("PL", [])
+        self.assertEqual(self.runCommand("edit-playlist", "PLnone", "--title", "x"), 1)
+        self.assertIn("was not found", self.output.getvalue())
+        self.api.failPlaylistUpdateFor.add("PL")
+        self.assertEqual(self.runCommand("edit-playlist", "PL", "--title", "x"), 2)
+        self.assertIn("You can only edit your own playlists", self.output.getvalue())
+
     def test_hungarian_output_to_a_file_or_pipe_does_not_crash(self):
         # Run the real script in a new process with its output going to a pipe, without
         # PYTHONIOENCODING, like "MyPlaylists.cmd > log.txt". The error message

@@ -83,9 +83,11 @@ WRITE_COST = 50        # one insert, update or delete
 VIDEO_UPDATE_COST = READ_COST + WRITE_COST
 DAILY_QUOTA = 10000    # the default daily quota of a Google Cloud project
 
-# YouTube rejects titles longer than 100 characters, descriptions longer than 5,000 bytes
-# (in UTF-8, so accented letters and emoji count more than once), and both if they contain '<' or '>'.
+# YouTube rejects video titles longer than 100 characters, playlist titles longer than 150,
+# descriptions longer than 5,000 bytes (in UTF-8, so accented letters and emoji count more than
+# once), and all of them if they contain '<' or '>'.
 MAX_TITLE_LENGTH = 100
+MAX_PLAYLIST_TITLE_LENGTH = 150
 MAX_DESCRIPTION_BYTES = 5000
 FORBIDDEN_CHARS = "<>"
 
@@ -118,12 +120,12 @@ class InvalidChangesError(Exception):
         self.errors = errors
 
 
-def titleError(title):
+def titleError(title, maxLength=MAX_TITLE_LENGTH):
     # Returns the problem with a title, or None if YouTube accepts it.
     if not title.strip():
         return "title is empty"
-    if len(title) > MAX_TITLE_LENGTH:
-        return "title is longer than " + str(MAX_TITLE_LENGTH) + " characters"
+    if len(title) > maxLength:
+        return "title is longer than " + str(maxLength) + " characters"
     if any(c in title for c in FORBIDDEN_CHARS):
         return "title must not contain '<' or '>'"
     return None
@@ -281,6 +283,91 @@ def loadMyPlaylists():
         else:
             break
     return playlists
+
+
+class PlaylistNotFoundError(Exception):
+    pass
+
+
+def checkPlaylistChanges(title, description):
+    # The new title and description of a playlist (None: keep it) in the form they are sent:
+    # the title trimmed, the description normalized. Raises InvalidChangesError if YouTube would
+    # reject them. Needs no sign-in, so the command checks them before signing in.
+    if title is not None:
+        title = title.strip()
+    if description is not None:
+        description = normalizeDescription(description)
+    errors = [problem for problem in (None if title is None else titleError(title, MAX_PLAYLIST_TITLE_LENGTH),
+                                      None if description is None else descriptionError(description))
+              if problem]
+    if errors:
+        raise InvalidChangesError(errors)
+    return title, description
+
+
+def loadPlaylistSnippet(playlistId):
+    # The snippet (title, description, ...) of one playlist.
+    response = execute(youtube.playlists().list(
+        part="snippet",
+        id=playlistId,
+        maxResults=1
+    ), READ_COST)
+    if not response.get("items"):
+        raise PlaylistNotFoundError("Playlist " + playlistId + " was not found (it was deleted, or it is"
+                                    " private and not yours)")
+    return response["items"][0]["snippet"]
+
+
+def editPlaylist(playlistId, title=None, description=None, dryRun=False):
+    # Changes the title and/or the description of a playlist (None: keep it) in one update. The
+    # values must come from checkPlaylistChanges. Returns False if YouTube refused the change
+    # (typically: the playlist belongs to another channel).
+    oldSnippet = loadPlaylistSnippet(playlistId)
+    oldTitle = oldSnippet.get("title", "")
+    oldDescription = oldSnippet.get("description", "")
+    print("Playlist " + playlistId + ": '" + oldTitle + "'")
+    if title == oldTitle:
+        title = None
+    if description is not None and description == normalizeDescription(oldDescription):
+        description = None
+    if title is None and description is None:
+        print("The playlist already has this title and description, nothing to change.")
+        return True
+
+    if title is not None:
+        print(("[dry-run] Would rename" if dryRun else "Renaming") + " the playlist to '" + title + "'")
+    if description == "":
+        print(("[dry-run] Would clear" if dryRun else "Clearing") + " the playlist description")
+    elif description is not None:
+        print(("[dry-run] Would change" if dryRun else "Changing") + " the playlist description to:")
+        for line in description.split("\n"):
+            print("  | " + line)
+    if dryRun:
+        planChanges(1)
+        return True
+
+    # playlists.update with part="snippet" replaces the whole snippet, so the writable fields
+    # that do not change must be sent back, otherwise they get cleared.
+    snippet = dict(
+        title=oldTitle if title is None else title,
+        description=oldDescription if description is None else description
+    )
+    if "defaultLanguage" in oldSnippet:
+        snippet["defaultLanguage"] = oldSnippet["defaultLanguage"]
+    try:
+        execute(youtube.playlists().update(
+            part="snippet",
+            body=dict(
+                id=playlistId,
+                snippet=snippet
+            )
+        ), WRITE_COST)
+    except Exception as e:
+        if isQuotaError(e):
+            raise
+        print("ERROR changing playlist " + playlistId + ": " + str(e))
+        return False
+    return True
 
 
 def getSortKeyOfVideo(video):

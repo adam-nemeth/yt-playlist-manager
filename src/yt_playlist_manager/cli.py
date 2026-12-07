@@ -37,6 +37,11 @@
 #                   is changed.
 #                     yt-playlist-manager replace <playlistId> <fromText> <toText> [--field title|description] [--dry-run]
 #
+#   edit-playlist   Change the title and/or the description of a playlist (the description from
+#                   the command line, or from a UTF-8 text file for several lines)
+#                     yt-playlist-manager edit-playlist <playlistId> [--title <title>]
+#                                         [--description <text> | --description-file <file>] [--dry-run]
+#
 #   clean           Remove unavailable videos (deleted, or private videos of other channels)
 #                     yt-playlist-manager clean <playlistId> [<playlistId> ...] [--dry-run]
 #
@@ -45,10 +50,10 @@
 #
 # Wherever a playlist ID is expected, a YouTube link with list=... works too.
 #
-# --dry-run (sort, sync, merge, csv-to-youtube, replace, clean) only prints what would change,
+# --dry-run (sort, sync, merge, csv-to-youtube, replace, edit-playlist, clean) only prints what would change,
 # and how much of the daily API quota the real run needs.
 #
-# Exit codes: 0 = done, 1 = invalid CSV file or arguments (nothing changed), 2 = some videos could not be
+# Exit codes: 0 = done, 1 = invalid CSV file or arguments (nothing changed), 2 = some videos (or the playlist) could not be
 # changed (the rest is done), 3 = YouTube API error (e.g. daily quota used up; run again later).
 #
 # The same command runs as "python -m yt_playlist_manager" or, in a clone without installing,
@@ -136,6 +141,39 @@ def runReplace(args):
         for title in failures:
             print("  " + title)
         sys.exit(2)
+
+
+def runEditPlaylist(args):
+    # args.newTitle and args.newDescription were read and checked in main(), before signing in.
+    try:
+        ok = youtube_common.editPlaylist(args.playlistId, title=args.newTitle, description=args.newDescription,
+                                         dryRun=args.dryRun)
+    except youtube_common.PlaylistNotFoundError as e:
+        print("ERROR: " + str(e))
+        sys.exit(1)
+    if not ok:
+        print("The playlist could not be changed. You can only edit your own playlists.")
+        sys.exit(2)
+
+
+def readDescriptionFile(path):
+    # The text of a --description-file: UTF-8, with or without BOM.
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            return f.read()
+    except UnicodeDecodeError:
+        raise ValueError("The description file is not UTF-8: " + path + " (save it as UTF-8)") from None
+
+
+def checkEditPlaylistArguments(args):
+    # Reads and checks the new title and description of edit-playlist, so a mistake fails before
+    # signing in. Sets args.newTitle and args.newDescription (None: keep it).
+    if args.title is None and args.description is None and args.descriptionFile is None:
+        raise ValueError("give the new title (--title) and/or description (--description or --description-file)")
+    description = args.description
+    if args.descriptionFile is not None:
+        description = readDescriptionFile(args.descriptionFile)
+    args.newTitle, args.newDescription = youtube_common.checkPlaylistChanges(args.title, description)
 
 
 def runClean(args):
@@ -269,6 +307,20 @@ def createParser():
                                help="Only print what would change, do not modify anything")
     replaceParser.set_defaults(func=runReplace)
 
+    editPlaylistHelp = "Change the title and/or the description of a playlist"
+    editPlaylistParser = subparsers.add_parser("edit-playlist", help=editPlaylistHelp, description=editPlaylistHelp + ".")
+    editPlaylistParser.add_argument("playlistId", metavar="playlist", type=playlistArgument,
+                                    help="ID or link of the playlist")
+    editPlaylistParser.add_argument("--title", help="New title of the playlist (at most 150 characters)")
+    descriptionGroup = editPlaylistParser.add_mutually_exclusive_group()
+    descriptionGroup.add_argument("--description",
+                                  help="New description of the playlist (\"\" clears it)")
+    descriptionGroup.add_argument("--description-file", dest="descriptionFile", metavar="FILE",
+                                  help="Read the new description from this UTF-8 text file (for several lines)")
+    editPlaylistParser.add_argument("--dry-run", action="store_true", dest="dryRun",
+                                    help="Only print what would change, do not modify anything")
+    editPlaylistParser.set_defaults(func=runEditPlaylist)
+
     cleanParser = subparsers.add_parser("clean", help="Remove unavailable videos (deleted, or private videos of other "
                                                       "channels) from playlist(s)")
     cleanParser.add_argument("playlistIds", nargs="+", metavar="playlist", type=playlistArgument,
@@ -302,6 +354,18 @@ def main():
         # An empty search text would insert toText between every character of every title.
         print("ERROR: the text to replace must not be empty.")
         sys.exit(1)
+
+    if args.mode == "edit-playlist":
+        try:
+            checkEditPlaylistArguments(args)
+        except InvalidChangesError as e:
+            print("ERROR: YouTube would reject this, nothing was changed:")
+            for error in e.errors:
+                print("  " + error)
+            sys.exit(1)
+        except (ValueError, OSError) as e:
+            print("ERROR: " + str(e))
+            sys.exit(1)
 
     if args.mode == "csv-to-youtube":
         # Read and check the CSV structure before logging in, so a broken file fails fast.

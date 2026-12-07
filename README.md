@@ -5,7 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/adam-nemeth/yt-playlist-manager/blob/main/LICENSE)
 
 **Sort YouTube playlists alphabetically, merge or sync many playlists into one, bulk-edit
-video titles and descriptions, and edit a whole playlist in Excel, from the command line.**
+video titles and descriptions, retitle playlists, and edit a whole playlist in Excel, from
+the command line.**
 
 YouTube can't sort a playlist by title: YouTube Studio only offers date added, date
 published, popularity, or dragging videos one by one. That is painful once a playlist has
@@ -30,6 +31,7 @@ credentials, and nothing is sent anywhere else.
 | `youtube-to-csv` | **Export a YouTube playlist to CSV** (Excel, LibreOffice, Google Sheets), one row per video, in playlist order. |
 | `csv-to-youtube` | **Edit a playlist in a spreadsheet:** reorder rows, rename titles, edit descriptions or add videos, and apply it all back to YouTube at once. |
 | `replace` | **Bulk-edit video titles or descriptions:** find and replace a piece of text in the titles (or descriptions) of a playlist's videos. Only the matching text changes, the rest stays. |
+| `edit-playlist` | **Change a playlist's title and description,** also a description of several lines from a text file. |
 | `clean` | **Remove "Deleted video" and "Private video" entries** from a playlist. |
 | `list` | List your playlists with their IDs and video counts. |
 
@@ -390,6 +392,26 @@ changed. Videos from other channels are skipped and listed at the end.
 > when this is the case. If such a run stops halfway (for example, the quota is used up),
 > don't just run it again. Finish the rest by hand, or with a CSV file.
 
+### `edit-playlist`: change a playlist's title and description
+
+```bash
+yt-playlist-manager edit-playlist PLxxxx... --title "Italy 2026" --dry-run
+yt-playlist-manager edit-playlist PLxxxx... --description "Every video of our trip, day by day."
+yt-playlist-manager edit-playlist PLxxxx... --title "Italy 2026" --description-file italy.txt
+```
+
+Give `--title`, a description, or both; whatever you leave out stays as it is. Both are
+sent in one update. For a description of several lines, put it in a text file (saved as
+UTF-8) and use `--description-file`. `--description ""` clears the description.
+
+The new values are checked before signing in. A playlist title can have at most 150
+characters, a description at most 5,000 bytes, and neither can contain `<` or `>`. Spaces
+and empty lines at the start or end are removed. The dry run shows the new title and
+description. If the playlist already has them, nothing is sent.
+
+Only your own playlists can be changed. Its privacy setting, its videos and their order
+are not touched.
+
 ### `clean`: remove deleted and private videos
 
 Over time, playlists collect entries of videos that can't be watched anymore. YouTube shows
@@ -415,8 +437,8 @@ playlist; the video itself is not touched.
 | Code | Meaning |
 | --- | --- |
 | `0` | Done. |
-| `1` | Invalid arguments, an invalid CSV file, or a `replace` whose result YouTube would reject. Nothing was changed. |
-| `2` | Some videos could not be changed (listed in the output). Everything else is done. |
+| `1` | Invalid arguments, an invalid CSV file, a `replace` or `edit-playlist` whose result YouTube would reject, or a playlist that was not found by `edit-playlist`. Nothing was changed. |
+| `2` | Some videos, or the playlist of `edit-playlist`, could not be changed (listed in the output). Everything else is done. |
 | `3` | YouTube API error (for example, the daily quota is used up). Run the same command again later to continue. |
 
 ## Saving your settings in launcher scripts
@@ -439,6 +461,7 @@ resets at midnight Pacific Time. Approximate cost per operation:
 | Moving, adding or removing one video | 50 |
 | Renaming one video or changing its description (both at once also count once) | 51 |
 | Reading the descriptions (per 50 videos; `replace --field description`, CSV with descriptions) | 1 |
+| Changing a playlist's title and/or description | 51 |
 
 So about **200 changes fit into one day**. Sorting a playlist that is already almost in
 order is cheap, because only the videos that are out of place are moved.
