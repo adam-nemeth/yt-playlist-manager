@@ -3,7 +3,7 @@
 Versions are `vYYYY.MM.DD.N`: the release date, then a build number that counts every
 release ever made and never resets (see [Versioning](README.md#versioning)).
 
-## Unreleased
+## v2026.12.14.2 (2026-12-14)
 
 - New `edit-playlist` command: changes the title and/or the description of a playlist, in
   one update (51 quota units). A description of several lines can come from a UTF-8 text
